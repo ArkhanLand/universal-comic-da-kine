@@ -13,7 +13,7 @@ from ucd.auth.libby import CredentialStoreError, LibbyAuthenticationError
 from ucd.download.cache import cache_root
 from ucd.exceptions import ComicDownloaderError, InvalidComicInputError
 from ucd.input.cbz import CBZInputAdapter
-from ucd.input.libby_overdrive import LibbyOverDriveReadAdapter
+from ucd.input.libby_overdrive import LibbyOverDriveReadAdapter, libby_title_id
 from ucd.input.marvel_unlimited import MarvelUnlimitedAdapter
 from ucd.metadata import prepare_comic_metadata
 from ucd.output.cbz import (
@@ -469,6 +469,11 @@ def download(
     failures = 0
 
     def download_filename(title: str, series: str | None, issue_number: str | None) -> str:
+        # Libby catalog titles can be identical across unrelated editions.
+        # Use the same filename for the preflight check and completed export.
+        if selected == "libby-overdrive":
+            filename = make_cbz_filename_from_metadata(title, None, None)
+            return f"{filename.removesuffix('.cbz')} [Libby {libby_title_id(source)}].cbz"
         filename = make_cbz_filename_from_metadata(title, series, issue_number)
         # Always disambiguate Marvel issue zero; optionally do so for all issues.
         if isinstance(adapter, MarvelUnlimitedAdapter) and (
@@ -533,12 +538,8 @@ def download(
                     metadata_ready=check_destination,
                 )
                 publication = prepare_comic_metadata(publication)
-                filename = (
-                    make_cbz_filename_from_metadata(publication.title, None, None)
-                    if publication.service == "libby-overdrive" and publication.issue_number is None
-                    else download_filename(
-                        publication.title, publication.series, publication.issue_number
-                    )
+                filename = download_filename(
+                    publication.title, publication.series, publication.issue_number
                 )
                 destination = output_dir / filename
                 # Publish only a complete archive, including failures during writing.

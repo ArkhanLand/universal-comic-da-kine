@@ -295,6 +295,42 @@ def test_cli_workers(tmp_path, monkeypatch):
         assert cbz.read("00001.jpg") == server.images["z.jpg"]
 
 
+def test_cli_same_title_ids(tmp_path, monkeypatch):
+    server = Server()
+    output = tmp_path / "output"
+    output.mkdir()
+    legacy = output / "Avengers, Volume 1.cbz"
+    legacy.write_bytes(b"existing archive")
+    covers = {"123": jpeg("red"), "456": jpeg("yellow")}
+
+    def factory(**kwargs):
+        adapter = server.adapter(tmp_path / "cache", monkeypatch)
+
+        def catalog_media(client, library, session, title_id):
+            server.images["cover.jpg"] = covers[title_id]
+            return {**server.catalog, "title": "Avengers, Volume 1", "id": title_id}
+
+        monkeypatch.setattr(LibbyClient, "catalog_media", catalog_media)
+        return adapter
+
+    monkeypatch.setattr("ucd.cli.LibbyOverDriveReadAdapter", factory)
+    runner = CliRunner()
+    options = ["--service", "libby-overdrive", "--issue-delay", "0", "--output-dir", str(output)]
+    result = runner.invoke(app, ["download", "123", "456", *options])
+    assert result.exit_code == 0, result.output
+    assert legacy.read_bytes() == b"existing archive"
+    for title_id, cover in covers.items():
+        with ZipFile(output / f"Avengers, Volume 1 [Libby {title_id}].cbz") as archive:
+            assert archive.read("00000.jpg") == cover
+
+    server.calls.clear()
+    result = runner.invoke(app, ["download", "https://share.libbyapp.com/title/123", *options])
+    assert result.exit_code == 0, result.output
+    assert "Skipped existing output" in result.output
+    assert not any(request.url.path.endswith(".jpg") for request in server.calls)
+    assert len(list(output.glob("*.cbz"))) == 3
+
+
 def test_partial_receipts(tmp_path, monkeypatch):
     server = Server()
     server.fail = "a.jpg"

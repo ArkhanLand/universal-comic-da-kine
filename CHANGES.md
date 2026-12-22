@@ -33,6 +33,8 @@ features as work lands, and finalize this section against the release commit.
 - Retain original Marvel image bytes in a persistent cache with SHA-256
   verification and per-fetch acquisition records. Reuse known assets despite
   changing delivery URLs; retain older acquisitions when refreshing.
+- Disambiguate Libby downloads with a stable numeric title ID in every output
+  filename, preserving older unsuffixed archives.
 - Support explicit refresh independently of output overwrite. Recover missing
   or corrupt cache entries by downloading them again.
 - Process multiple issue arguments sequentially with acquisition progress,

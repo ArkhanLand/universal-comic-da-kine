@@ -847,7 +847,10 @@ pagination policy. The complete normalized publication goes through existing
 metadata preparation and CBZ output. A temporary archive is published only
 when writing succeeds. Missing explicit issue numbering uses the full Libby
 title for the output filename, retaining series metadata without making a
-series position into a volume number.
+series position into a volume number. Every Libby filename includes a
+`[Libby TITLE_ID]` suffix: the same checkout has the same path whether
+requested by ID or share URL, and distinct editions with identical titles
+do not collide. Older unsuffixed files are left unchanged.
 
 The platform cache root is displayed by `ucd cache where`, overridden by
 `--cache-dir` or `UCD_CACHE_DIR`. Libby title directories use stable numeric
