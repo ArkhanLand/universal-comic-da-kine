@@ -35,6 +35,8 @@ features as work lands, and finalize this section against the release commit.
   changing delivery URLs; retain older acquisitions when refreshing.
 - Disambiguate Libby downloads with a stable numeric title ID in every output
   filename, preserving older unsuffixed archives.
+- Accept safe relative HTML as well as XHTML Libby fixed-layout component
+  identities without relaxing path or image-mapping validation.
 - Support explicit refresh independently of output overwrite. Recover missing
   or corrupt cache entries by downloading them again.
 - Process multiple issue arguments sequentially with acquisition progress,

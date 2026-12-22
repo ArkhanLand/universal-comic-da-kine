@@ -832,10 +832,12 @@ executes.
 Two fixed-layout image mappings are supported. The observed Mecha-Ude
 `html/cover.xhtml` and `html/pageNNN.xhtml` documents bind to corresponding
 page element IDs; their stylesheets supply one background image URL. Other
-publisher-named XHTML documents can supply a single direct `<img src>` without
+publisher-named HTML or XHTML documents can supply a single direct `<img src>` without
 an element ID. Resolve that reference against the document URL or its
 validated same-origin `<base href>`. Never derive an image name or page
-identity from a publisher filename. Plain ID selectors and a single background
+identity from a publisher filename. Safe relative component identities may
+end in either `.html` or `.xhtml`; traversal, absolute paths, queries,
+and fragments are still rejected. Plain ID selectors and a single background
 URL are accepted; conflicting mappings, conditional image rules, unsafe
 document paths, foreign origins, and invalid image bytes fail before
 publication. Stylesheets are fetched once per distinct URL during an
