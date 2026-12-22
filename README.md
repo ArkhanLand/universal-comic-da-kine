@@ -147,8 +147,10 @@ The cover comes from a landmark or, when landmarks are absent, a unique TOC
 entry titled `Cover`. Omitted spine linearity defaults to reading-sequence
 content except for that identified cover; explicit auxiliary entries retain
 their non-narrative role. RTL does not reverse spine order. Libby filenames
-use the full title when no explicit issue number is known, preventing different
-volumes of the same series from sharing a filename.
+use the full title and always append the OverDrive title ID, for example
+`Avengers, Volume 1 [Libby 12345].cbz`. Different editions with identical
+titles therefore have different output paths. Older files without the ID are
+left untouched and do not suppress downloads to the new filenames.
 
 If navigation does not identify the cover, first inspect the book in Libby.
 Then use `--cover-index N` to select its zero-based spine component explicitly

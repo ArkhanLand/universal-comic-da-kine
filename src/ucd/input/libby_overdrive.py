@@ -257,6 +257,28 @@ def safe_metadata(catalog: dict[str, Any], book: dict[str, Any]) -> dict[str, An
     }
 
 
+def _matches_title_url(url: str) -> bool:
+    parts = urlsplit(url)
+    return (
+        parts.scheme == "https"
+        and parts.netloc == "share.libbyapp.com"
+        and bool(re.fullmatch(r"/title/[0-9]+", parts.path))
+        and not parts.query
+        and not parts.fragment
+    )
+
+
+def libby_title_id(source: str) -> str:
+    """Return the numeric ID from a bare ID or canonical Libby title URL."""
+    if re.fullmatch(r"[0-9]+", source):
+        return source
+
+    if _matches_title_url(source):
+        return urlsplit(source).path.rsplit("/", 1)[1]
+
+    raise InvalidComicInputError("Use an OverDrive title ID or a Libby title share URL.")
+
+
 class LibbyOverDriveReadAdapter(InputAdapter):
     name = "libby-overdrive"
 
@@ -299,14 +321,7 @@ class LibbyOverDriveReadAdapter(InputAdapter):
         self.cover_index = cover_index
 
     def matches_url(self, url: str) -> bool:
-        parts = urlsplit(url)
-        return (
-            parts.scheme == "https"
-            and parts.netloc == "share.libbyapp.com"
-            and bool(re.fullmatch(r"/title/\d+", parts.path))
-            and not parts.query
-            and not parts.fragment
-        )
+        return _matches_title_url(url)
 
     def get_publication(
         self,
@@ -315,7 +330,7 @@ class LibbyOverDriveReadAdapter(InputAdapter):
         metadata_ready: MetadataCallback | None = None,
     ) -> Publication:
         """Open the checkout, acquire its images, then build a Publication."""
-        title_id = self._title_id(source)
+        title_id = libby_title_id(source)
         reader = OverDriveReadClient(self.read)
 
         # 1. Verify the active checkout and open its authorized reader.
@@ -368,16 +383,6 @@ class LibbyOverDriveReadAdapter(InputAdapter):
         )
 
         return publication
-
-    def _title_id(self, source: str) -> str:
-        """Accept a title ID or the canonical public title URL."""
-        if re.fullmatch(r"[0-9]+", source):
-            return source
-
-        if self.matches_url(source):
-            return urlsplit(source).path.rsplit("/", 1)[1]
-
-        raise InvalidComicInputError("Use an OverDrive title ID or a Libby title share URL.")
 
     def _open_rendition(
         self, title_id: str, reader: OverDriveReadClient
