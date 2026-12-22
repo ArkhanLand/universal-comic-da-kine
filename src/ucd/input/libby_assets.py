@@ -214,8 +214,9 @@ class Asset:
 def _component_keys(spine: list[dict[str, Any]]) -> set[str]:
     """Validate source document identities before fetching components.
 
-    Publishers choose their own XHTML filenames. A filename is provenance,
-    not proof that the document contains an element with the same name.
+    Publishers choose their own HTML or XHTML filenames. A filename is
+    provenance, not proof that the document contains an element with the same
+    name.
     Filename stems are only used by the supported CSS-background convention.
     """
     keys: set[str] = set()
@@ -225,7 +226,7 @@ def _component_keys(spine: list[dict[str, Any]]) -> set[str]:
         original = part.get("-odread-original-path", part.get("path"))
         if (
             not isinstance(original, str)
-            or not re.fullmatch(r"(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.xhtml", original)
+            or not re.fullmatch(r"(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.x?html", original)
             or any(segment in {".", ".."} for segment in original.split("/"))
         ):
             raise ServiceResponseError("Unsupported fixed-layout component path.")
@@ -310,7 +311,7 @@ def map_assets(
             reader.validate_resource(base, origin)
 
             # A single img is a direct document-to-image association. Do not
-            # assume it has an ID, or that its name matches the XHTML filename.
+            # assume it has an ID, or a name matching the component filename.
             # Multiple images or SVG compositions need a separate rendering policy.
             if len(document.images) > 1 or document.svg_images:
                 raise ServiceResponseError("Component is not one unambiguous inline page image.")

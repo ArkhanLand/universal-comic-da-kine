@@ -612,6 +612,35 @@ def test_inline_originals(tmp_path, monkeypatch):
     assert capture["assets"][0]["source_path"] == "/OEBPS/images/cover.jpg"
 
 
+@pytest.mark.parametrize(
+    "template",
+    ["publisher_001_{number:03}.html", "pages/{number}.html"],
+    ids=["flat", "nested"],
+)
+def test_html_components(tmp_path, monkeypatch, template):
+    server = InlineServer()
+    # Both observed path layouts are safe relative HTML document identities.
+    paths = []
+    for number, part in enumerate(server.book["spine"], start=1):
+        image = server.component_images.pop("/" + part["path"])
+        path = template.format(number=number)
+        part["path"] = path
+        part["-odread-original-path"] = path
+        server.component_images["/" + path] = image
+        paths.append(path)
+    server.book["nav"]["landmarks"][0]["path"] = paths[0]
+
+    result = server.adapter(tmp_path, monkeypatch).get_publication("123")
+    assert result.cover.path.read_bytes() == server.images["cover.jpg"]
+    assert [page.path.read_bytes() for page in result.narrative] == [
+        server.images["z.jpg"],
+        server.images["a.jpg"],
+    ]
+    capture = json.loads(next(tmp_path.glob("libby-overdrive/123/captures/*.json")).read_text())
+    assert capture["complete"]
+    assert [asset["component"] for asset in capture["assets"]] == paths
+
+
 @pytest.mark.parametrize("workers", [1, 4])
 def test_toc_collection(tmp_path, monkeypatch, workers):
     server = InlineServer()
@@ -814,15 +843,32 @@ def test_inline_base(tmp_path, monkeypatch):
         "OEBPS/../outside.xhtml",
         "https://example.com/page.xhtml",
         "OEBPS/page.xhtml?token=secret",
+        "../outside.html",
+        "OEBPS/../outside.html",
+        "https://example.com/page.html",
+        "OEBPS/page.html?token=secret",
+        "OEBPS/page.html#anchor",
+        "OEBPS/page.htm",
     ],
-    ids=["parent", "traversal", "absolute", "query"],
+    ids=[
+        "parent",
+        "traversal",
+        "absolute",
+        "query",
+        "html-parent",
+        "html-traversal",
+        "html-absolute",
+        "html-query",
+        "html-fragment",
+        "other-extension",
+    ],
 )
 def test_source_paths(tmp_path, monkeypatch, path):
     server = InlineServer()
     server.book["spine"][1]["-odread-original-path"] = path
     with pytest.raises(ServiceResponseError, match="component path"):
         server.adapter(tmp_path, monkeypatch).get_publication("123")
-    assert not any(r.url.path.endswith(".xhtml") for r in server.calls)
+    assert not any(r.url.path.endswith((".xhtml", ".html")) for r in server.calls)
 
 
 def test_inline_encoded(tmp_path, monkeypatch):
