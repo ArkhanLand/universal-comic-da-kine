@@ -120,14 +120,22 @@ linearity values, and verify that TOC content cannot invalidate a valid cover
 landmark. Live downloads and visual checks succeeded for Daredevil (2014)
 Volumes 1 and 2 under these automatic rules.
 
-### Explicit cover selection
+### Marvel collections and explicit cover selection
+
+For downloads and loan inspections with catalog publisher `Marvel`, UCD can infer spine index 0
+when the fixed-layout spine runs consecutively from `pages/1.xhtml`, every
+`linear` field is absent, landmarks are absent, and a TOC without a cover
+entry starts at `pages/5.xhtml` or `pages/6.xhtml`. Mighty Thor Vol. 5 starts
+on page 5, while Vol. 4 starts on page 6. The capture records `cover_index: 0` and
+`cover_source: "inferred"` under `interpretation`. The separate `cover.front`
+thumbnail plays no role in this decision.
 
 *Daredevil by Mark Waid (2011), Volume 3* (title `4455543`) supplied 166
 pre-paginated components with no linearity fields or landmarks. Its TOC has
 seven chapter entries, beginning at `pages/6.xhtml`, and no cover entry. The
 reader screenshot confirmed that page 1 displays the collection's front cover.
 This is a user confirmation; the navigation itself does not establish that
-role, so automatic selection continues to reject this metadata.
+role. Automatic selection requires the full pattern above.
 
 For a confirmed cover, `ucd download --cover-index N` provides an explicit
 zero-based spine index. It applies only to a single Libby title in that
@@ -686,8 +694,8 @@ Decode as follows, matching `decode_openbook()`:
    That `b` object is the decoded openbook/BIF map.
 5. Validate the rendition before interpreting it: a nonempty spine, supported
    fixed layout (`rendition-layout=pre-paginated`), valid supplied Boolean
-   `linear` values, and one unambiguous cover reference under the landmark/TOC
-   rules above. Omitted linearity uses the documented reading-sequence default;
+   `linear` values, and a cover resolved by navigation, the Marvel fallback,
+   or an explicit user selection. Omitted linearity uses the documented reading-sequence default;
    a cover explicitly marked linear is a conflict unless explicitly selected
    by the user through `--cover-index`.
    Reading direction comes from the explicit openbook property, not filename

@@ -232,6 +232,34 @@ class ReadRendition:
     # A user selection is interpretation, not a change to the source map.
     cover_index: int | None = None
 
+    publisher: str | None = None
+
+    @property
+    def inferred_cover(self) -> bool:
+        """Recognize the observed Marvel collections after fixed-layout validation."""
+        if self.cover_index is not None or (self.publisher or "").strip().casefold() != "marvel":
+            return False
+        nav = self.openbook.get("nav")
+        if not isinstance(nav, dict) or "landmarks" in nav:
+            return False
+        toc = nav.get("toc")
+        spine = self.openbook.get("spine", [])
+        if not isinstance(toc, list) or not toc or len(spine) < 6:
+            return False
+        for number, entry in enumerate(spine, 1):
+            if "linear" in entry or entry.get("path") != f"pages/{number}.xhtml":
+                return False
+        for item in toc:
+            if not isinstance(item, dict) or not isinstance(item.get("title"), str):
+                return False
+            if item["title"].strip().casefold() == "cover" or item.get("type") == "cover":
+                return False
+            path = item.get("path")
+            if not isinstance(path, str) or not path.strip():
+                return False
+        first_path: str = toc[0]["path"]
+        return first_path in ("pages/5.xhtml", "pages/6.xhtml")
+
     def component_roles(self) -> tuple[Literal["cover", "narrative", "nonlinear"], ...]:
         """Resolve roles for inspection, mapping, and page-side selection.
 
@@ -249,7 +277,7 @@ class ReadRendition:
             raise ServiceResponseError("Openbook has invalid spine linearity.")
 
         if self.cover_index is None:
-            cover = _cover_index(self.openbook.get("nav"), spine)
+            cover = 0 if self.inferred_cover else _cover_index(self.openbook.get("nav"), spine)
             if spine[cover].get("linear") is True:
                 raise ServiceResponseError("Cover navigation and spine semantics disagree.")
         else:
@@ -341,7 +369,11 @@ class OverDriveReadClient:
         raise ServiceResponseError("Too many redirects during reader acquisition.")
 
     def fetch_openbook(
-        self, passport: dict[str, Any], *, cover_index: int | None = None
+        self,
+        passport: dict[str, Any],
+        *,
+        cover_index: int | None = None,
+        publisher: str | None = None,
     ) -> ReadRendition:
         urls = passport.get("urls")
         web = urls.get("web") if isinstance(urls, dict) else None
@@ -368,6 +400,6 @@ class OverDriveReadClient:
         if response.status_code != 200:
             raise ServiceResponseError("Reader page was not available after fulfillment.")
         buid = (parsed.hostname or "").split(".")[0].removeprefix("dewey-")
-        rendition = ReadRendition(web, decode_openbook(response.text, buid), cover_index)
+        rendition = ReadRendition(web, decode_openbook(response.text, buid), cover_index, publisher)
         rendition.summary()  # Refuse unsupported or ambiguous structure immediately.
         return rendition

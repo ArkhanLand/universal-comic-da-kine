@@ -996,3 +996,76 @@ def test_component_cfc0():
 def test_component_multiple_bodies():
     with pytest.raises(ServiceResponseError, match="multiple encoded bodies"):
         component_html('parent.__bif_cfc0(self, "AAAA");parent.__bif_cfc1(self, "AAAA")')
+
+
+@pytest.fixture
+def marvel_collection():
+    server = InlineServer()
+    server.catalog["publisher"] = {"name": "Marvel"}
+    server.book["nav"] = {"toc": [{"title": "Issue One", "path": "pages/6.xhtml"}]}
+    server.book["spine"] = [
+        {"path": f"pages/{i}.xhtml", "rendition-layout": "pre-paginated"} for i in range(1, 7)
+    ]
+    server.book["-odread-cmpt-params"] *= 2
+    for i in range(1, 7):
+        name = "cover.jpg" if i == 1 else f"{i}.jpg"
+        server.component_images[f"/pages/{i}.xhtml"] = name
+        if i > 1:
+            server.images[name] = jpeg((i * 30, 0, 0))
+    return server
+
+
+@pytest.mark.parametrize("first_page", [5, 6])
+def test_marvel_collection_cover(tmp_path, monkeypatch, marvel_collection, first_page):
+    server = marvel_collection
+    server.book["nav"]["toc"][0]["path"] = f"pages/{first_page}.xhtml"
+    publication = server.adapter(tmp_path, monkeypatch).get_publication("123")
+    assert publication.cover.path.read_bytes() == server.images["cover.jpg"]
+    assert len(publication.narrative) == 5
+    capture = json.loads(next(tmp_path.glob("libby-overdrive/123/captures/*.json")).read_text())
+    assert capture["interpretation"] == {"cover_index": 0, "cover_source": "inferred"}
+    assert capture["sources"]["reader"]["nav"] == server.book["nav"]
+
+
+@pytest.mark.parametrize("case", ["publisher", "linear", "gap", "toc", "ambiguous"])
+def test_marvel_collection_rejects_uncertain_cover(tmp_path, monkeypatch, marvel_collection, case):
+    server = marvel_collection
+    if case == "publisher":
+        server.catalog["publisher"] = "Other"
+    elif case == "linear":
+        server.book["spine"][2]["linear"] = True
+    elif case == "gap":
+        server.book["spine"][2]["path"] = "pages/9.xhtml"
+    elif case == "toc":
+        server.book["nav"]["toc"][0]["path"] = "pages/4.xhtml"
+    else:
+        server.book["nav"]["toc"] += [{"title": "Cover", "path": "pages/2.xhtml"}] * 2
+    with pytest.raises(ServiceResponseError, match="unambiguous"):
+        server.adapter(tmp_path, monkeypatch).get_publication("123")
+
+
+def test_marvel_collection_explicit_cover(tmp_path, monkeypatch, marvel_collection):
+    server = marvel_collection
+    server.book["nav"]["toc"].append({"title": "Cover", "path": "pages/2.xhtml"})
+    publication = server.adapter(tmp_path, monkeypatch).get_publication("123")
+    assert publication.cover.path.read_bytes() == server.images["2.jpg"]
+    capture = json.loads(next(tmp_path.glob("libby-overdrive/123/captures/*.json")).read_text())
+    assert "interpretation" not in capture
+
+
+def test_marvel_collection_override(tmp_path, monkeypatch, marvel_collection):
+    server = marvel_collection
+    publication = server.adapter(tmp_path, monkeypatch, cover_index=2).get_publication("123")
+    assert publication.cover.path.read_bytes() == server.images["3.jpg"]
+    capture = json.loads(next(tmp_path.glob("libby-overdrive/123/captures/*.json")).read_text())
+    assert capture["interpretation"] == {"cover_index": 2}
+
+
+def test_marvel_collection_partial_capture(tmp_path, monkeypatch, marvel_collection):
+    server = marvel_collection
+    server.fail = "5.jpg"
+    with pytest.raises(ServiceResponseError, match="HTTP 500"):
+        server.adapter(tmp_path, monkeypatch).get_publication("123")
+    capture = json.loads(next(tmp_path.glob("libby-overdrive/123/captures/*.json")).read_text())
+    assert not capture["complete"]
+    assert capture["interpretation"] == {"cover_index": 0, "cover_source": "inferred"}

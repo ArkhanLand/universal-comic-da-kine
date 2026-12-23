@@ -152,7 +152,12 @@ use the full title and always append the OverDrive title ID, for example
 titles therefore have different output paths. Older files without the ID are
 left untouched and do not suppress downloads to the new filenames.
 
-If navigation does not identify the cover, first inspect the book in Libby.
+For fixed-layout Marvel collections with no landmarks, TOC cover, or spine
+linearity fields, UCD infers the first component as the cover only when the
+spine runs consecutively from `pages/1.xhtml` and the TOC starts at
+`pages/5.xhtml` or `pages/6.xhtml`. The capture manifest marks this choice as inferred.
+
+If automatic selection fails, first inspect the book in Libby.
 Then use `--cover-index N` to select its zero-based spine component explicitly
 (`0` selects the first component). This option accepts one Libby title per
 command and overrides automatic cover selection for that invocation only:

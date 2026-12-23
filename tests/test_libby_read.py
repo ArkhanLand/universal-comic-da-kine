@@ -507,9 +507,13 @@ def test_inspect_summary(monkeypatch):
     monkeypatch.setattr(
         LibbyClient, "open_loan", lambda *args, **kwargs: {"message": "signed-secret"}
     )
-    monkeypatch.setattr(
-        OverDriveReadClient, "fetch_openbook", lambda *args: ReadRendition(WEB, BOOK)
-    )
+    monkeypatch.setattr(LibbyClient, "catalog_media", lambda *args: {"publisher": "Marvel"})
+
+    def fetch_openbook(self, passport, *, publisher):
+        assert publisher == "Marvel"
+        return ReadRendition(WEB, BOOK, publisher=publisher)
+
+    monkeypatch.setattr(OverDriveReadClient, "fetch_openbook", fetch_openbook)
     monkeypatch.setenv("UCD_DEV_COMMANDS", "1")
     dev_app = typer.Typer()
     dev_app.callback()(main)

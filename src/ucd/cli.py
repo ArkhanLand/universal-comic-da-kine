@@ -13,7 +13,7 @@ from ucd.auth.libby import CredentialStoreError, LibbyAuthenticationError
 from ucd.download.cache import cache_root
 from ucd.exceptions import ComicDownloaderError, InvalidComicInputError
 from ucd.input.cbz import CBZInputAdapter
-from ucd.input.libby_overdrive import LibbyOverDriveReadAdapter, libby_title_id
+from ucd.input.libby_overdrive import LibbyOverDriveReadAdapter, catalog_publisher, libby_title_id
 from ucd.input.marvel_unlimited import MarvelUnlimitedAdapter
 from ucd.metadata import prepare_comic_metadata
 from ucd.output.cbz import (
@@ -318,6 +318,7 @@ def inspect_loan(
             client = LibbyClient(api_client, progress=typer.echo)
             connection, session, _ = store.select_loan(client, title_id, name=library_card)
             typer.echo(f"Active checkout found on {connection.name}.")
+            catalog = client.catalog_media(connection.library, session, title_id)
             typer.echo("Opening OverDrive Read loan…")
 
             def save_renewed(updated_session: Session) -> None:
@@ -341,7 +342,9 @@ def inspect_loan(
         typer.echo("Establishing reader connection and decoding openbook…")
         # Separate cookie jar: no API credentials are forwarded to the reader.
         with httpx.Client(timeout=30, follow_redirects=False) as read_client:
-            rendition = OverDriveReadClient(read_client).fetch_openbook(passport)
+            rendition = OverDriveReadClient(read_client).fetch_openbook(
+                passport, publisher=catalog_publisher(catalog)
+            )
             summary = rendition.summary()
         typer.echo(f"Spine components: {summary['spine_components']}")
         typer.echo(f"Cover components: {summary['cover_components']}")

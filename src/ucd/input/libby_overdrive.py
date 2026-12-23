@@ -88,6 +88,10 @@ def _named(value: Any) -> str | None:
     return _text(value)
 
 
+def catalog_publisher(catalog: dict[str, Any]) -> str | None:
+    return _named(catalog.get("publisher"))
+
+
 def bibliographic(title_id: str, catalog: dict[str, Any], book: dict[str, Any]) -> dict[str, Any]:
     """Prefer catalog bibliography; use reader values as documented fallbacks."""
     # Identity and title.
@@ -135,7 +139,7 @@ def bibliographic(title_id: str, catalog: dict[str, Any], book: dict[str, Any]) 
         series=_text(catalog.get("series")) or _text(detailed.get("seriesName")),
         # Series readingOrder does not prove issue/volume numbering.
         publication_date=_date(catalog.get("publishDate")),
-        publisher=_named(catalog.get("publisher")),
+        publisher=catalog_publisher(catalog),
         imprint=_named(catalog.get("imprint")),
         language=language,
         description=_text(catalog.get("description")) or _text(fallback),
@@ -379,6 +383,7 @@ class LibbyOverDriveReadAdapter(InputAdapter):
             capture,
             records,
             complete=True,
+            inferred_cover=rendition.inferred_cover,
             sources=safe_metadata(catalog, rendition.openbook),
         )
 
@@ -416,7 +421,9 @@ class LibbyOverDriveReadAdapter(InputAdapter):
         )
 
         self.status("Decoding metadata…")
-        rendition = reader.fetch_openbook(passport, cover_index=self.cover_index)
+        rendition = reader.fetch_openbook(
+            passport, cover_index=self.cover_index, publisher=catalog_publisher(catalog)
+        )
 
         return catalog, rendition
 
@@ -436,6 +443,7 @@ class LibbyOverDriveReadAdapter(InputAdapter):
         capture = uuid4().hex
 
         records: list[dict[str, Any]] = []
+        inferred_cover = rendition.inferred_cover
         narrative: list[Page] = []
         cover: Page | None = None
 
@@ -489,7 +497,14 @@ class LibbyOverDriveReadAdapter(InputAdapter):
 
                     # Persist each verified association. A later failure leaves
                     # valid originals and their per-fetch receipts intact.
-                    self._write_capture(title_id, title, capture, records, complete=False)
+                    self._write_capture(
+                        title_id,
+                        title,
+                        capture,
+                        records,
+                        complete=False,
+                        inferred_cover=inferred_cover,
+                    )
 
                     if progress:
                         progress(title, number + 1, total)
@@ -531,6 +546,7 @@ class LibbyOverDriveReadAdapter(InputAdapter):
         records: list[dict[str, Any]],
         *,
         complete: bool,
+        inferred_cover: bool = False,
         sources: dict[str, Any] | None = None,
     ) -> None:
         """Atomically replace the manifest as verified images accumulate."""
@@ -549,6 +565,8 @@ class LibbyOverDriveReadAdapter(InputAdapter):
         # later reader can distinguish user-assigned roles from source facts.
         if self.cover_index is not None:
             manifest["interpretation"] = {"cover_index": self.cover_index}
+        elif inferred_cover:
+            manifest["interpretation"] = {"cover_index": 0, "cover_source": "inferred"}
 
         destination = self.root / title_id / "captures" / f"{capture}.json"
         data = json.dumps(manifest, indent=2).encode()
