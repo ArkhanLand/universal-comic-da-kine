@@ -38,7 +38,9 @@ def test_metadata(tmp_path: Path) -> None:
         ),
     )
 
-    data = json.loads(make_comicbookinfo(publication))
+    encoded = make_comicbookinfo(publication)
+    assert not encoded.decode("utf-8").startswith("\ufeff")
+    data = json.loads(encoded)
 
     assert data["appID"] == "Universal Comic Da Kine"
 

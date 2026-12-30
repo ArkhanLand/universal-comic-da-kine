@@ -10,7 +10,8 @@ from typer.testing import CliRunner
 from ucd.auth.libby import Connection, LibbyAuthenticationError, Library, Session
 from ucd.cli import main, register_development_commands
 from ucd.exceptions import ServiceResponseError, UnavailableError
-from ucd.input.libby_overdrive_read import OverDriveReadClient, ReadRendition, decode_openbook
+from ucd.input.libby_overdrive_read import OverDriveReadClient, ReadRendition
+from ucd.input.libby_text import decode_openbook
 
 WEB = "https://dewey-a10b92.read.libbyapp.com/"
 BOOK = {
@@ -92,7 +93,7 @@ def test_envelope_framing(tail):
 
 
 def test_array_string_boundaries():
-    from ucd.input.libby_overdrive_read import _embedded_array
+    from ucd.input.libby_text import _embedded_array
 
     literal = json.dumps(['bracket ] and quote "', "second"])
     html = literal + "; window.tDataLocale={};"

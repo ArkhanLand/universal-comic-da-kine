@@ -24,6 +24,7 @@ from uuid import uuid4
 import httpx
 
 from ucd.exceptions import ComicDownloaderError, ServiceResponseError, UnavailableError
+from ucd.text import document_text, response_text
 
 # The legacy sentry-read.svc.overdrive.com host presents a mismatched
 # certificate. Use Libby's web gateway with normal hostname verification.
@@ -123,7 +124,10 @@ def _claims(identity: str) -> dict[str, Any]:
     """Read expiry/card hints only; decoding a JWT does not verify its signature."""
     try:
         payload = identity.split(".")[1]
-        value = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        text = document_text(
+            base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)), kind="json"
+        )
+        value = json.loads(text)
         return value if isinstance(value, dict) else {}
     except (ValueError, IndexError):
         return {}
@@ -202,8 +206,9 @@ class LibbyClient:
                 message = "Libby connection failed before a response was received."
             raise ServiceResponseError(message) from None
         try:
-            data = response.json()
-        except ValueError:
+            text = response_text(response, kind="json")
+            data = json.loads(text)
+        except (ValueError, ServiceResponseError):
             data = None
         if isinstance(data, dict) and data.get("result") == "client_upgrade_required":
             raise ServiceResponseError("Libby requires a newer client version; update UCD.")
@@ -437,7 +442,7 @@ class LibbyClient:
             "dewey-url": "https://libbyapp.com",
             "spec": "V31",
         }
-        encoded = base64.b64encode(json.dumps(codex).encode()).decode()
+        encoded = base64.b64encode(json.dumps(codex).encode("utf-8")).decode("ascii")
         open_kind = "magazine" if kind == "magazine" else "book"
         url = f"{GATEWAY}/open/{open_kind}/card/{quote(session.card_id, safe='')}/title/{title_id}"
         params = {"t": encoded, "website_id": library.website_id}
@@ -464,7 +469,8 @@ class ConnectionStore:
         if not self.path.exists():
             return []
         try:
-            data = json.loads(self.path.read_text())
+            text = document_text(self.path.read_bytes(), kind="json")
+            data = json.loads(text)
             if data["schema_version"] != 1:
                 raise ValueError
             connections = [
@@ -493,11 +499,10 @@ class ConnectionStore:
         try:
             raw = self.secrets.get_password(KEYRING_SERVICE, connection.secret_id)
             data = json.loads(raw) if raw else {}
-            session = (
-                Session(**{"client_version": None, **data["session"]})
-                if data.get("session")
-                else None
-            )
+            session = None
+            if data.get("session"):
+                fields: dict[str, Any] = {"client_version": None, **data["session"]}
+                session = Session(**fields)
             if not isinstance(data.get("card_number"), str) or not data["card_number"]:
                 raise ValueError
             if not isinstance(data.get("pin"), str):
@@ -540,7 +545,9 @@ class ConnectionStore:
             updated.append(connection)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         # Same-directory replacement prevents partially written configuration.
-        with NamedTemporaryFile(mode="w", dir=self.path.parent, delete=False) as stream:
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=self.path.parent, delete=False
+        ) as stream:
             temporary = Path(stream.name)
             try:
                 json.dump(

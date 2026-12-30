@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import json
 import re
@@ -21,11 +22,12 @@ from ucd.auth.libby import (
 )
 from ucd.cli import app
 from ucd.exceptions import ServiceResponseError, UnavailableError
-from ucd.input.libby_assets import component_html, css_images
 from ucd.input.libby_overdrive import LibbyOverDriveReadAdapter, bibliographic
+from ucd.input.libby_text import component_html, css_images
 from ucd.metadata import prepare_comic_metadata
 from ucd.models import PartialDate
 from ucd.output.cbz import write_cbz
+from ucd.text import document_text, response_text
 
 
 def jpeg(color, size=(100, 150)):
@@ -345,6 +347,16 @@ def test_partial_receipts(tmp_path, monkeypatch):
     server.adapter(tmp_path, monkeypatch).get_publication("123")
     assert len(list(tmp_path.glob("libby-overdrive/123/shards/objects/*/*/*"))) == 3
     assert len(list(tmp_path.glob("libby-overdrive/123/shards/acquisitions/*/*/*.json"))) == 5
+
+
+# Check that the stylesheet parser maps valid rules and rejects incomplete ones.
+def test_css_leading_bom():
+    assert css_images(document_text(b"\xef\xbb\xbf/* no page styles */\n", kind="css"), {"p"}) == {}
+    assert css_images(
+        document_text(b"\xef\xbb\xbf#p {background-image: url(a)}", kind="css"), {"p"}
+    ) == {"p": "a"}
+    with pytest.raises(ServiceResponseError, match="malformed"):
+        css_images(document_text(b"\xef\xbb\xbf#unfinished", kind="css"), {"p"})
 
 
 def test_map_before_images(tmp_path, monkeypatch):
@@ -1069,3 +1081,35 @@ def test_marvel_collection_partial_capture(tmp_path, monkeypatch, marvel_collect
     capture = json.loads(next(tmp_path.glob("libby-overdrive/123/captures/*.json")).read_text())
     assert not capture["complete"]
     assert capture["interpretation"] == {"cover_index": 0, "cover_source": "inferred"}
+
+
+# Check stylesheet parsing when the HTTP charset is incorrect.
+@pytest.mark.parametrize("encoding", ["utf-8-sig", "utf-16", "utf-32"])
+def test_response_bom_wins(encoding):
+    response = httpx.Response(
+        200,
+        content='#p{background:url("雪.jpg")}'.encode(encoding),
+        headers={"Content-Type": "text/css; charset=windows-1252"},
+    )
+    assert css_images(response_text(response, kind="css"), {"p"}) == {"p": "雪.jpg"}
+
+
+# Verify that markup and stylesheet parsing preserve image references.
+def test_reader_image_references():
+    assert component_html('<img src="a\ufeffb">').images == ["a\ufeffb"]
+    assert css_images('#p{background:url("a\ufeffb")}', {"p"}) == {"p": "a\ufeffb"}
+
+
+# Verify that the component parser honors the server's declared encoding.
+def test_component_charset():
+    response = httpx.Response(
+        200, content=b'<img src="\x80.jpg">', headers={"Content-Type": "text/html; charset=cp1252"}
+    )
+    assert component_html(response_text(response, kind="html")).images == ["€.jpg"]
+
+
+# Check that an unknown embedded charset produces a controlled reader error.
+def test_unknown_embedded_charset():
+    blob = base64.b64encode(b'<meta charset="unknown-encoding">').decode("ascii")
+    with pytest.raises(ServiceResponseError, match="component markup"):
+        component_html(f'parent.__bif_cfc0(self, "{blob}")')

@@ -9,7 +9,7 @@ from dataclasses import dataclass, field, replace
 from datetime import date
 from io import BytesIO
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Literal
 from zipfile import BadZipFile, ZipFile, ZipInfo
 
 from PIL import Image
@@ -20,6 +20,7 @@ from ucd.exceptions import InvalidComicInputError
 from ucd.input.base import InputAdapter, MetadataCallback, ProgressCallback
 from ucd.metadata import prepare_comic_metadata
 from ucd.models import Creator, Page, PartialDate, Publication, SourceRepresentation
+from ucd.text import document_text, parse_xml
 
 logger = logging.getLogger(__name__)
 CACHE_PATH = Path.home() / ".local" / "share" / "ucd" / "cbz"
@@ -108,13 +109,19 @@ def _date(year: object, month: object, day: object) -> date | PartialDate | None
     return None
 
 
-def _comicinfo(data: bytes, image_count: int) -> _Metadata | None:
+# Decode an archive metadata field immediately. Return None on invalid text so
+# the caller can fall back to the next metadata source and retain the original.
+def _metadata_text(data: bytes, kind: Literal["xml", "json"]) -> str | None:
     try:
-        # Reject DTDs rather than permitting entity expansion, including
-        # UTF-16 XML.
-        if b"<!DOCTYPE" in data.replace(b"\x00", b"").upper():
-            raise ValueError("DTDs are unsupported")
-        root = ET.fromstring(data)
+        return document_text(data, kind=kind)
+    except (ValueError, LookupError):
+        logger.warning("Invalid %s metadata encoding; trying fallback metadata", kind)
+        return None
+
+
+def _comicinfo(data: str, image_count: int) -> _Metadata | None:
+    try:
+        root = parse_xml(data)
         if root.tag != "ComicInfo":
             raise ValueError("expected ComicInfo root")
     except (ET.ParseError, ValueError) as exc:
@@ -165,7 +172,7 @@ def _comicinfo(data: bytes, image_count: int) -> _Metadata | None:
     return result
 
 
-def _comicbookinfo(data: bytes) -> _Metadata:
+def _comicbookinfo(data: str) -> _Metadata:
     result = _Metadata()
     if not data:
         return result
@@ -303,8 +310,13 @@ class CBZInputAdapter(InputAdapter):
                 raise InvalidComicInputError("CBZ needs images and at most one ComicInfo.xml")
             images.sort(key=_order)
             raw_xml = archive.read(metadata[0]) if metadata else None
-            xml = _comicinfo(raw_xml, len(images)) if raw_xml is not None else None
-            meta = xml if xml is not None else _comicbookinfo(archive.comment)
+            xml_text = _metadata_text(raw_xml, "xml") if raw_xml is not None else None
+            xml = _comicinfo(xml_text, len(images)) if xml_text is not None else None
+            if xml is None:
+                comment = _metadata_text(archive.comment, "json")
+                meta = _comicbookinfo(comment or "")
+            else:
+                meta = xml
             title = meta.fields.setdefault("title", source.stem)
             if metadata_ready:
                 metadata_ready(title, meta.fields.get("series"), meta.fields.get("issue_number"))
@@ -363,7 +375,7 @@ class CBZInputAdapter(InputAdapter):
             }
             _atomic_write(
                 sharded_path(self.cache_dir, "sources", digest, ".json"),
-                (json.dumps(record, indent=2) + "\n").encode(),
+                (json.dumps(record, indent=2) + "\n").encode("utf-8"),
             )
             publication = Publication(
                 service=self.name,

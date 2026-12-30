@@ -13,191 +13,23 @@ URLs and component authorization remain ephemeral. Image redirects may use
 the explicitly allowed asset CDN; documents stay on the reader origin.
 """
 
-import base64
 import re
 from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass, field
-from html.parser import HTMLParser
 from io import BytesIO
 from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
-import tinycss2  # type: ignore[import-untyped]
 from PIL import Image, UnidentifiedImageError
 
 from ucd.download.parallel import fetch_ordered
 from ucd.exceptions import ServiceResponseError
-from ucd.input.libby_overdrive_read import _STRING, OverDriveReadClient, ReadRendition, _js_string
+from ucd.input.libby_overdrive_read import OverDriveReadClient, ReadRendition
+from ucd.input.libby_text import ComponentHTML, component_html, css_images
 from ucd.models import DownloadedImageFile
-
-
-class ComponentHTML(HTMLParser):
-    """Keep image references, element IDs, and stylesheet/base locations."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.stylesheets: list[str] = []
-        self.ids: set[str] = set()
-        self.base: str | None = None
-        # Some publishers put the page image directly in XHTML instead of CSS.
-        # Keep these references transient, like stylesheet and base URLs.
-        self.images: list[str] = []
-        self.svg_images: list[str] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        fields = dict(attrs)
-        identifier = fields.get("id")
-        if identifier:
-            self.ids.add(identifier)
-
-        source = fields.get("src")
-        if tag == "img" and source:
-            self.images.append(source)
-
-        svg_source = fields.get("href") or fields.get("xlink:href")
-        if tag == "image" and svg_source:
-            self.svg_images.append(svg_source)
-
-        href = fields.get("href")
-        if tag == "link" and "stylesheet" in (fields.get("rel") or "").split() and href:
-            self.stylesheets.append(href)
-
-        if tag == "base" and href:
-            if self.base is not None and self.base != href:
-                raise ServiceResponseError("Component has conflicting document bases.")
-            self.base = href
-
-
-def component_html(html: str, kdigits: Any = None) -> ComponentHTML:
-    """Decode known component envelopes as data, never executing reader JS.
-
-    cfc0 is base64, cfc1 swaps four-character groups, and cfc3 applies
-    the reader's printable-ASCII shift using the openbook's kdigits key.
-    """
-    parsed = ComponentHTML()
-    parsed.feed(html)
-    calls = list(re.finditer(r"parent\.__bif_cfc(\d+)\s*\(", html))
-    if not calls:
-        return parsed
-    if len(calls) != 1:
-        raise ServiceResponseError("Component has multiple encoded bodies.")
-    call = calls[0]
-    version = call[1]
-    if version not in {"0", "1", "3"}:
-        raise ServiceResponseError("Unsupported fixed-layout component encoding.")
-    try:
-        tail = html[call.end() :]
-        argument = re.match(r"\s*self\s*,\s*", tail)
-        if argument is None:
-            raise ValueError
-        literal = _STRING.match(tail, argument.end())
-        if literal is None or not re.match(r"\s*\)", tail[literal.end() :]):
-            raise ValueError
-        blob = _js_string(literal.group())
-        if version == "1":
-            blob = re.sub(r"(.)(.)(.)(.)", r"\4\2\3\1", blob)
-        elif version == "3":
-            if (
-                not isinstance(kdigits, list)
-                or not kdigits
-                or not isinstance(kdigits[0], str)
-                or not re.fullmatch(r"[0-9]+", kdigits[0])
-            ):
-                raise ServiceResponseError("Component encoding requires a valid reader key.")
-            key = kdigits[0]
-            output = []
-            for index, char in enumerate(blob):
-                code = ord(char)
-                digit = int(key[index % len(key)])
-                if digit:
-                    code += (index + digit) % 94
-                    if code > 126:
-                        code = code % 126 + 32
-                output.append(chr(code))
-            blob = "".join(output)
-        decoded = base64.b64decode(blob, validate=True).decode("utf-8")
-        parsed.feed(decoded)
-    except (ValueError, UnicodeError):
-        raise ServiceResponseError("Cannot decode fixed-layout component markup.") from None
-    return parsed
-
-
-def _background_url(value: list[Any]) -> str:
-    """Read one URL token, refusing layers or other background expressions."""
-    tokens = [token for token in value if token.type not in {"whitespace", "comment"}]
-    urls: list[str] = []
-
-    for token in tokens:
-        if token.type == "url":
-            urls.append(token.value)
-        elif token.type == "function" and token.lower_name == "url":
-            arguments = [item for item in token.arguments if item.type != "whitespace"]
-            if len(arguments) == 1 and arguments[0].type == "string":
-                urls.append(arguments[0].value)
-
-    if len(tokens) != 1 or len(urls) != 1 or not urls[0]:
-        raise ServiceResponseError("Page background is not one unambiguous image URL.")
-
-    return urls[0]
-
-
-def css_images(css: str, wanted: set[str]) -> dict[str, str]:
-    """Accept plain ID selectors and one background URL; refuse ambiguity.
-
-    This is a source mapping reader, not a browser cascade implementation.
-    Unsupported rules targeting required pages fail instead of guessing.
-    """
-    result: dict[str, str] = {}
-
-    for rule in tinycss2.parse_stylesheet(css, skip_comments=True, skip_whitespace=True):
-        if rule.type == "error":
-            raise ServiceResponseError("Reader stylesheet is malformed.")
-
-        # Conditional rules cannot supply an unconditional page mapping.
-        if rule.type != "qualified-rule":
-            if rule.type == "at-rule" and rule.content:
-                nested = tinycss2.serialize(rule.content)
-                if "background" in nested and any(
-                    re.search(r"#" + re.escape(key) + r"\b", nested) for key in wanted
-                ):
-                    raise ServiceResponseError("Page images use unsupported conditional CSS.")
-            continue
-
-        # Ignore rules that do not describe background images.
-        declarations = [
-            d
-            for d in tinycss2.parse_declaration_list(
-                rule.content, skip_comments=True, skip_whitespace=True
-            )
-            if d.type == "declaration" and d.lower_name in {"background-image", "background"}
-        ]
-        if not declarations:
-            continue
-
-        # Only plain ID selectors bind a page to an image.
-        selectors = tinycss2.serialize(rule.prelude).strip().split(",")
-        targets = [s.strip()[1:] for s in selectors if re.fullmatch(r"#[\w-]+", s.strip())]
-        relevant = wanted.intersection(targets)
-        selector_text = tinycss2.serialize(rule.prelude)
-        mentioned = {
-            key for key in wanted if re.search(r"#" + re.escape(key) + r"\b", selector_text)
-        }
-        if mentioned != relevant:
-            raise ServiceResponseError("Page images use unsupported CSS selectors.")
-        if not relevant:
-            continue
-
-        for declaration in declarations:
-            image_url = _background_url(declaration.value)
-
-            for target in relevant:
-                if target in result and result[target] != image_url:
-                    raise ServiceResponseError("Conflicting page image mappings.")
-                result[target] = image_url
-
-    return result
+from ucd.text import response_text
 
 
 @dataclass(frozen=True)
@@ -266,7 +98,8 @@ def _load_component(
         url += "?" + params[position]
 
     response = reader.resource(url, origin)
-    document = component_html(response.text, rendition.openbook.get("-odread-kdigits"))
+    html = response_text(response, kind="html")
+    document = component_html(html, rendition.openbook.get("-odread-kdigits"))
     return document, url
 
 
@@ -330,9 +163,10 @@ def map_assets(
                     response = reader.resource(stylesheet, origin)
                     if "text/css" not in response.headers.get("Content-Type", ""):
                         raise ServiceResponseError("Expected a reader stylesheet.")
+                    css = response_text(response, kind="css")
                     styles[stylesheet] = {
                         name: urljoin(stylesheet, ref)
-                        for name, ref in css_images(response.text, keys).items()
+                        for name, ref in css_images(css, keys).items()
                     }
                 if key in document.ids and key in styles[stylesheet]:
                     mapped.add(styles[stylesheet][key])

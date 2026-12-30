@@ -40,6 +40,7 @@ from ucd.exceptions import (
 )
 from ucd.input.base import InputAdapter, MetadataCallback, ProgressCallback
 from ucd.models import Creator, DownloadedImageFile, Page, Pages, Publication
+from ucd.text import response_text
 
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -55,6 +56,18 @@ METADATA_PATH = f"{COMICS_PATH}/metadata"
 ASSETS_PATH = f"{COMICS_PATH}/assets"
 WORK_PATH = "/tmp/ucd/marvel"
 CACHE_PATH = cache_root() / "marvel-unlimited"
+
+
+# Given Marvel issue HTML, locate the page data assignment and decode its first JSON value.
+# Return that value without consuming the trailing markup.
+def _parse_issue_data(html: str) -> Any:
+    """Read a JSON literal immediately after a marker, allowing trailing markup."""
+    marker = "window['__marvel-fitt__']="
+    start = html.find(marker)
+    if start == -1:
+        raise ServiceResponseError("Unable to find Marvel issue data in response")
+    value, _ = json.JSONDecoder().raw_decode(html[start + len(marker) :])
+    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,16 +181,8 @@ class MarvelUnlimitedAdapter(InputAdapter):
         response = self.client.get(issue_url)
         response.raise_for_status()
 
-        html = response.text
-
-        marker = "window['__marvel-fitt__']="
-        start = html.find(marker)
-        if start == -1:
-            raise ServiceResponseError("Unable to find Marvel issue data in response")
-        start += len(marker)
-
-        decoder = json.JSONDecoder()
-        page_data, _ = decoder.raw_decode(response.text[start:])
+        html = response_text(response, kind="html")
+        page_data = _parse_issue_data(html)
 
         try:
             issue_data = page_data["page"]["content"]["issueDetails"]
@@ -205,7 +210,8 @@ class MarvelUnlimitedAdapter(InputAdapter):
                 f"No downloadable digital edition is available for Marvel digital ID {digital_id}"
             )
         response.raise_for_status()
-        data: dict[str, Any] = response.json()
+        text = response_text(response, kind="json")
+        data: dict[str, Any] = json.loads(text)
 
         # Marvel-specific data. This needs to be turned into a Publication():
         meta: dict[str, Any] = data["data"]["results"][0]["issue_meta"]
@@ -225,8 +231,9 @@ class MarvelUnlimitedAdapter(InputAdapter):
             )
         response.raise_for_status()
 
+        text = response_text(response, kind="json")
         try:
-            result = response.json()["data"]["results"][0]
+            result = json.loads(text)["data"]["results"][0]
             subscriber = result["auth_state"]["subscriber"]
             pages = result["pages"]
         except (KeyError, IndexError, TypeError) as exc:

@@ -35,7 +35,9 @@ def test_metadata(tmp_path: Path) -> None:
         ),
     )
 
-    root = ET.fromstring(make_comicinfo(publication))
+    encoded = make_comicinfo(publication)
+    assert not encoded.decode("utf-8").startswith("\ufeff")
+    root = ET.fromstring(encoded)
 
     def value(tag: str) -> str | None:
         element = root.find(tag)

@@ -3,6 +3,37 @@
 This guide separates working extension points from the intended public
 interface. There is no stable plugin API or automatic plugin discovery yet.
 
+## UCD coding standard for text
+
+- Decode every complete UTF-8 input document with strict `utf-8-sig`, including
+  inputs explicitly labeled `UTF-8` or an equivalent alias. This accepts both
+  signed and unsigned UTF-8 and consumes at most one leading signature.
+- Keep decoded text as `str`. Never strip signatures from individual fields
+  or decode fragments independently.
+- Write generated text documents with `utf-8` without adding a signature.
+  Specify `encoding="utf-8"` for text files and `.encode("utf-8")` for bytes.
+  Preserve original source bytes unchanged.
+
+### Decode text at ingestion
+
+Wrap any operation that produces text bytes in `ucd.text.document_text` so
+the result is already a string when assigned. For HTTP, check the status and
+content type first, then use `response_text` to include the transport charset.
+
+```python
+html = document_text(base64.b64decode(blob, validate=True), kind="html")
+parsed.feed(html)
+css = response_text(response, kind="css")
+```
+
+Choose the document kind explicitly for HTML, CSS, XML and JSON. Parsers
+receive `str`. Keep source bytes separately when needed for preservation.
+Images, archives and other binary payloads stay as bytes.
+
+Decode with strict `utf-8-sig` by default. An explicit Unicode signature
+takes precedence over the HTTP charset, followed by a format-specific
+declaration. Never infer an encoding from the positions of zero bytes.
+
 ## Current implementation
 
 `src/ucd/input/base.py` defines `InputAdapter` with `name`,

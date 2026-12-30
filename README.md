@@ -281,6 +281,9 @@ test-network`) and require suitable access.
 
 ## Development process
 
+Follow the [UCD coding standard for text](docs/adapters.md#ucd-coding-standard-for-text).
+Use `utf-8-sig` for complete UTF-8 input documents and `utf-8` for generated output.
+
 UCD is developed with assistance from AI coding tools, including ChatGPT and
 Codex. They are used for tasks such as implementation, refactoring, testing,
 documentation, research, and code review.

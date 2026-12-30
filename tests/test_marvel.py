@@ -21,8 +21,10 @@ from ucd.input.marvel_unlimited import (
     _MarvelIssueData,
     _MarvelPageSource,
     _MarvelPageSources,
+    _parse_issue_data,
 )
 from ucd.models import Creator, Page, Pages
+from ucd.text import response_text
 
 
 def test_matches_url() -> None:
@@ -662,3 +664,12 @@ def test_download_can_include_catalog_id_for_nonzero_issues(
         assert acquired == ["92532"]
         assert sorted(path.name for path in output.iterdir()) == ["Example #1.cbz"]
         assert result.output.count("Skipped existing output:") == 1
+
+
+# Check that the issue parser reads Unicode JSON and ignores trailing HTML.
+def test_embedded_issue_data():
+    html = """window['__marvel-fitt__']={"title":"雪"};</script>"""
+    assert _parse_issue_data(html) == {"title": "雪"}
+    assert _parse_issue_data(
+        response_text(httpx.Response(200, content=html.encode()), kind="html")
+    ) == {"title": "雪"}

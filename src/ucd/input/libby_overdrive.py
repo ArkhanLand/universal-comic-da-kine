@@ -569,7 +569,7 @@ class LibbyOverDriveReadAdapter(InputAdapter):
             manifest["interpretation"] = {"cover_index": 0, "cover_source": "inferred"}
 
         destination = self.root / title_id / "captures" / f"{capture}.json"
-        data = json.dumps(manifest, indent=2).encode()
+        data = json.dumps(manifest, indent=2).encode("utf-8")
         _atomic_write(destination, data)
 
     def cleanup(self) -> None:

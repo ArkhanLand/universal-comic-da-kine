@@ -4,8 +4,6 @@ The eData decoding algorithm follows libby-archiver 0.4.0 (MIT).
 See THIRD_PARTY_NOTICES.md. No JavaScript from the service is executed.
 """
 
-import base64
-import json
 import re
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -15,133 +13,8 @@ import httpx
 
 from ucd.auth.libby import USER_AGENT, LibbyAuthenticationError
 from ucd.exceptions import ServiceResponseError, UnavailableError
-
-# Restricted string-array reader: accepts quoted JS strings, never expressions.
-_STRING = re.compile(r""""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*' """, re.X | re.S)
-_ESCAPES = {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v"}
-# Observed reader wrapper: the function parameter is bound directly to eData.
-# Recognize this fixed structure and read its literal argument without eval.
-_WRAPPED_EDATA = re.compile(
-    r"""
-    \(\s*function\s*\(\s*(?P<argument>[A-Za-z_$][\w$]*)\s*\)\s*\{
-    \s*try\s*\{\s*Object\.defineProperty\s*\(\s*window\s*,
-    \s*(?P<quote>['"])eData(?P=quote)\s*,\s*\{
-    \s*value\s*:\s*(?P=argument)\s*,
-    \s*writable\s*:\s*true\s*,
-    \s*enumerable\s*:\s*true\s*,
-    \s*configurable\s*:\s*true\s*\}\s*\)\s*;?\s*\}
-    \s*catch\s*\(\s*[A-Za-z_$][\w$]*\s*\)\s*\{
-    \s*window\.eData\s*=\s*(?P=argument)\s*;?\s*\}
-    \s*\}\s*\)\s*\(\s*(?P<array>\[)
-    """,
-    re.X,
-)
-
-
-def _js_string(literal: str) -> str:
-    body = literal[1:-1]
-    output: list[str] = []
-    index = 0
-    while index < len(body):
-        char = body[index]
-        index += 1
-        if char != "\\":
-            if char in "\r\n":
-                raise ValueError
-            output.append(char)
-            continue
-        if index >= len(body):
-            raise ValueError
-        escaped = body[index]
-        index += 1
-        if escaped in "xu":
-            count = 2 if escaped == "x" else 4
-            digits = body[index : index + count]
-            if len(digits) != count or not re.fullmatch(r"[0-9a-fA-F]+", digits):
-                raise ValueError
-            output.append(chr(int(digits, 16)))
-            index += count
-        elif escaped in "\\/'\"":
-            output.append(escaped)
-        elif escaped in _ESCAPES:
-            output.append(_ESCAPES[escaped])
-        else:
-            raise ValueError
-    return "".join(output)
-
-
-def _string_array(literal: str) -> list[str]:
-    body = literal[1:-1].strip()
-    if not body:
-        return []
-    values: list[str] = []
-    while body:
-        match = _STRING.match(body)
-        if match is None:
-            raise ValueError
-        values.append(_js_string(match.group()))
-        body = body[match.end() :].lstrip()
-        if not body:
-            break
-        if not body.startswith(","):
-            raise ValueError
-        body = body[1:].lstrip()
-    return values
-
-
-def _embedded_array(html: str, start: int) -> str:
-    """Read the literal array, ignoring brackets inside quoted strings."""
-    index = start + 1
-    while index < len(html):
-        while index < len(html) and html[index].isspace():
-            index += 1
-        if index < len(html) and html[index] == "]":
-            return html[start : index + 1]
-        match = _STRING.match(html, index)
-        if match is None:
-            raise ValueError
-        index = match.end()
-        while index < len(html) and html[index].isspace():
-            index += 1
-        if index < len(html) and html[index] == "]":
-            return html[start : index + 1]
-        if index >= len(html) or html[index] != ",":
-            raise ValueError
-        index += 1
-    raise ValueError
-
-
-def decode_openbook(html: str, buid: str) -> dict[str, Any]:
-    """Decode the embedded eData envelope without eval or reader execution."""
-    match = re.search(r"window\.eData\s*=\s*(?P<array>\[)", html)
-    if match is None:
-        match = _WRAPPED_EDATA.search(html)
-    if match is None:
-        raise ServiceResponseError("Reader page has no recognized openbook envelope.")
-    try:
-        if not re.fullmatch(r"[A-Za-z0-9-]+", buid):
-            raise ValueError
-        key = buid[::-1]
-        data = '"'.join(_string_array(_embedded_array(html, match.start("array"))))
-        if not data:
-            raise ValueError
-        output: list[str] = []
-        for index, char in enumerate(data):
-            digit = key[index % len(key)]
-            code = ord(char)
-            if digit in "123456789":
-                code += (index + int(digit)) % 94
-                if code > 126:
-                    code = code % 126 + 32
-            output.append(chr(code))
-        payload = base64.b64decode("".join(output), validate=True).decode("utf-8")
-        envelope = json.loads(payload)
-        openbook = envelope.get("b") if isinstance(envelope, dict) else None
-        if not isinstance(openbook, dict):
-            raise ValueError
-        return openbook
-    except (ValueError, UnicodeError, OverflowError):
-        raise ServiceResponseError("Cannot decode the reader's openbook envelope.") from None
+from ucd.input.libby_text import decode_openbook
+from ucd.text import response_text
 
 
 def _read_url(url: str, *, origin: str | None = None, image_cdn: bool = False) -> str:
@@ -399,7 +272,8 @@ class OverDriveReadClient:
         response = self._get(web, origin)
         if response.status_code != 200:
             raise ServiceResponseError("Reader page was not available after fulfillment.")
+        html = response_text(response, kind="html")
         buid = (parsed.hostname or "").split(".")[0].removeprefix("dewey-")
-        rendition = ReadRendition(web, decode_openbook(response.text, buid), cover_index, publisher)
+        rendition = ReadRendition(web, decode_openbook(html, buid), cover_index, publisher)
         rendition.summary()  # Refuse unsupported or ambiguous structure immediately.
         return rendition
