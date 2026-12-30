@@ -72,7 +72,12 @@ def _js_string(literal: str) -> str:
 
 
 # Given a bracketed array literal, parse its comma-separated string literals and return the
-# decoded strings in source order.
+# decoded strings in a Python list[str].
+#
+# For example, if passed the literal string:
+#   '[ "happy", "apple", "cart" ]'
+# (as you might find in javascript or Python source code), this returns the Python list:
+#   [ "happy", "apple", "cart" ].
 def _string_array(literal: str) -> list[str]:
     body = literal[1:-1].strip()
     if not body:
@@ -100,6 +105,8 @@ def _embedded_array(html: str, start: int) -> str:
     while index < len(html):
         while index < len(html) and html[index].isspace():
             index += 1
+        # This if statement is where the return value is found: the index of the
+        # closing bracket.
         if index < len(html) and html[index] == "]":
             return html[start : index + 1]
         match = _STRING.match(html, index)
@@ -120,27 +127,135 @@ def _embedded_array(html: str, start: int) -> str:
 # decode the embedded data and return the openbook dictionary from the JSON envelope.
 def decode_openbook(html: str, buid: str) -> dict[str, Any]:
     """Decode the embedded eData envelope without eval or reader execution."""
+
+    # This finds a section of the html that looks like this:
+    #
+    #   window.eData = [ "s1", "s2", "s3\x08s4" ]
+    #
+    # After this re.search, match.start("array") will point to the location in the html
+    # that contains the starting bracket.
+    # I will be using the above example throughout the code as illustration.
     match = re.search(r"window\.eData\s*=\s*(?P<array>\[)", html)
     if match is None:
         match = _WRAPPED_EDATA.search(html)
     if match is None:
         raise ServiceResponseError("Reader page has no recognized openbook envelope.")
+
     try:
+        # buid must match /^[A-Za-z0-9-]+$/. The use of fullmatch means the entire string
+        # must match the regex.
         if not re.fullmatch(r"[A-Za-z0-9-]+", buid):
             raise ValueError
+
+        # This simply reverses the string in 'buid'. For example, it would turn
+        # 'Hello-99' into '99-elloH'.
         key = buid[::-1]
+
+        # This next call will take the raw HTML, find the definition of
+        # window.eData there,] and then concat all of the values of that
+        # definition into a str, separated by a double-quote, like this,
+        # presented here as a Python string. This will also interpret any \x or
+        # \o codes and turn them into the actual byte, not the four-character
+        # string representing it.: The example string would look like this
+        #
+        # Index | Value
+        #     0 | s
+        #     1 | 1
+        #     2 | "
+        #     3 | s
+        #     4 | 2
+        #     5 | "
+        #     6 | s
+        #     7 | 3
+        #     8 | \x08
+        #     9 | s
+        #    10 | 4
+        #
         data = '"'.join(_string_array(_embedded_array(html, match.start("array"))))
         if not data:
             raise ValueError
+
+        # Initializing the output list. It will be built in the next loop.
         output: list[str] = []
+
+        # Enumerate, here, creats a list of indexes and charascters just like
+        # the one seen above.
+        #
         for index, char in enumerate(data):
-            digit = key[index % len(key)]
+            # Use index as an offset into the key string, and pick out a single char.
+            # Use mod so as to not overflow the index into the key
+            digit_index = index % len(key)
+            digit = key[digit_index]
+
+            # digit is now just a single character chosen from the key. As the
+            # loop proceeds, the vars will take on these values, assuming the
+            # key is '54321':
+            #
+            # index | char | digit
+            # --------------------
+            #     0 |    s |     5
+            #     1 |    1 |     4
+            #     2 |    " |     3
+            #     3 |    s |     2
+            #     4 |    2 |     1
+            #     5 |    " |     5
+            #     6 |    s |     4
+            #     7 |    3 |     3
+            #     8 | \x08 |     2
+            #     9 |    s |     1
+            #    10 |    4 |     5
+            #
             code = ord(char)
             if digit in "123456789":
                 code += (index + int(digit)) % 94
                 if code > 126:
                     code = code % 126 + 32
             output.append(chr(code))
+
+            # If the value of digit is not a number from 1-9, the original character
+            # is passed through unchanged. If it is, a little bit of adding and mod
+            # math results in a changed character.
+            #
+            # The above is just a simple caesar-style cipher. I'll walk through
+            # examples below. All strings will be in single quotes, and ints
+            # are unquoted.
+            #
+            # index | char | digit | code | (index+int(digit))%94 | code' | code'' | char(code'')
+            #     0 |  's' |   '5' |  115 |      0          5  =5 |   120 |    120 | 'x'
+            #     1 |  '1' |   '4' |   49 |      1          4  =5 |    54 |     54 | '6'
+            #     2 |  '"' |   '3' |   34 |      2          3  =5 |    39 |     39 | "'"
+            #     3 |  's' |   '2' |  115 |      3          2  =5 |   120 |    120 | "x"
+            #     4 |  '2' |   '1' |   50 |      4          1  =5 |    55 |     55 | '7'
+            #     5 |  '"' |   '5' |   34 |      5          5 =10 |    44 |     44 | ','
+            #     6 |  's' |   '4' |  115 |      6          4 =10 |   125 |    125 | '}'
+            #     7 |  '3' |   '3' |   51 |      7          3 =10 |    61 |     61 | '='
+            #     8 | '\x08' | '2' |    8 |      8          2 =10 |    18 |     18 | '\x18'
+            #     9 |  's' |   '1' |  115 |      9          1 =10 |   125 |    125 | '~'
+            #    10 |  '4' |   '5' |   52 |     10          5 =15 |    67 |     67 | 'C'
+            #
+            # So in this case, output becomes:
+            #
+            #  [ 'x', '6', '\'', 'x', '7', ',', '}', '=', "\x18", '~', 'C' ]
+            #
+            # Extending this further for more examples, here's what happens when
+            # code is increased by (index+int(digit)) and the result is more than
+            # 126:
+            #
+            #    11 |  '~' |   '4' |  126 |     11          4 =15 |   141 |     47 | '/'
+            #                                                                 (141
+            #                                                                % 126
+            #                                                                    =
+            #                                                                   15
+            #                                                                 + 32
+            #                                                                    =
+            #                                                                   47
+            #
+            # And here's what eventually happens once the index gets up to around 94:
+            #
+            #    89 | ...      '1' | ...        89          1 =90 | ...
+            #    90 | ...      '5' | ...        90          5 = 1 | ...
+            #
+
         text = document_text(base64.b64decode("".join(output), validate=True), kind="json")
         envelope = json.loads(text)
         openbook = envelope.get("b") if isinstance(envelope, dict) else None
