@@ -413,8 +413,10 @@ Resolve the library rather than assuming these identifiers are interchangeable.
 Support multiple saved card connections. Default a connection's readable name
 to its library key; ask for a distinct name when adding a second card at that
 library. `--library-card <name>` selects a saved connection during setup or
-download. Without an explicit selection, search cards in saved preference
-order for an active checkout and use the first match.
+download. `--ils-name <name>` selects an advertised authentication form when
+the lookup key does not uniquely identify it. Without an explicit card
+selection, search cards in saved preference order for an active checkout and
+use the first match.
 
 Store card numbers, PINs, and reusable authentication tokens in the system
 credential store. Ordinary UCD configuration holds connection names, library
@@ -474,8 +476,18 @@ The official client obtains authentication choices through
 `GET /auth/forms/<website-id>`. This consortium returned several local ILS
 choices; `ilsName=phoenix` specifically means Phoenix Public Library. A catalog
 lookup slug is not a general substitute for the selected form's `ilsName`.
-Current UCD submits the lookup key; that shortcut was confirmed for this card,
-not for arbitrary consortium members.
+On 2027-01-01, the San Francisco Public Library returned `websiteId=372`
+for its `sfpl` lookup slug, but its single local authentication form used
+`ilsName=sanfran`. The old shortcut caused HTTP 401 during card linking;
+linking and synchronizing the same card with the advertised ILS succeeded.
+
+UCD fetches the forms before a fresh bootstrap. It uses an explicitly selected
+`--ils-name` when provided, otherwise the exact lookup-key match or a sole
+advertised form. Multiple forms without a match require explicit selection.
+Unsupported non-local and mandatory CAPTCHA forms fail before sending card
+credentials. An explicit selection is saved with the non-secret connection
+configuration and reused on later fresh bootstraps; existing configurations
+without it continue to load. Valid cached sessions still bypass bootstrap.
 
 The direct setup sequence is:
 

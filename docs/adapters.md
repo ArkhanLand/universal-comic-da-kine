@@ -146,8 +146,10 @@ resolve the library key, prompt privately for a card number and PIN, verify
 service authentication, and save credentials/session tokens in a supported
 system credential store through `keyring`. `--library-card <name>` names or
 updates a connection; without it, the library key is the default name and a
-duplicate requires a distinct name. Ordered, versioned non-secret connection
-configuration is separate from the image cache.
+duplicate requires a distinct name. UCD resolves the advertised ILS form
+separately before a fresh card link. `--ils-name <name>` explicitly selects a
+form in libraries with ambiguous choices; this selection is saved in the
+non-secret connection configuration, separate from the image cache.
 
 `ucd.auth.libby` implements direct device creation, card linking,
 session verification/renewal, active-loan lookup across saved cards, and

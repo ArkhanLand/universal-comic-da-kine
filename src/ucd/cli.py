@@ -2,6 +2,7 @@ import os
 import sys
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from shutil import get_terminal_size
 from tempfile import TemporaryDirectory
@@ -183,6 +184,9 @@ def main() -> None:
 def initialize(
     service: str = typer.Option(..., "--service"),
     library_card: str | None = typer.Option(None, "--library-card"),
+    ils_name: str | None = typer.Option(
+        None, "--ils-name", help="Select a library authentication form when needed."
+    ),
 ) -> None:
     """Verify and save a library connection using the system credential store."""
     if service != "libby-overdrive":
@@ -214,6 +218,10 @@ def initialize(
         with httpx.Client(timeout=30, follow_redirects=False) as http_client:
             client = LibbyClient(http_client, progress=typer.echo)
             library = client.resolve_library(key)
+            if ils_name is not None:
+                library = replace(library, ils_name=ils_name)
+            elif previous and previous.library.website_id == library.website_id:
+                library = replace(library, ils_name=previous.library.ils_name)
             typer.echo(f"Library: {library.name} (websiteId {library.website_id})")
             name = library_card or key.strip().lower()
             if library_card is None and any(c.name == name for c in existing):
