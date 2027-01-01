@@ -266,6 +266,9 @@ def decode_openbook(html: str, buid: str) -> dict[str, Any]:
         raise ServiceResponseError("Cannot decode the reader's openbook envelope.") from None
 
 
+_READER_ANNOTATIONS = {"data-loc", "data-epub-type"}
+
+
 class ComponentHTML(HTMLParser):
     """Keep image references, element IDs, and stylesheet/base locations."""
 
@@ -280,11 +283,37 @@ class ComponentHTML(HTMLParser):
         # Keep these references transient, like stylesheet and base URLs.
         self.images: list[str] = []
         self.svg_images: list[str] = []
+        self.svg_nodes: list[tuple[str, dict[str, str | None]]] = []
+        self._svg_stack: list[str] = []
+        self._svg_invalid = False
+        self._non_page_text = False
+        self._text_context: str | None = None
+        self._wrapper_count = 0
+        self._svg_wrapper_invalid = False
 
     # Given a tag name and attribute pairs, record IDs, image references, stylesheets and the
     # document base on this parser. Return None.
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         fields = dict(attrs)
+        if tag in {"title", "script", "style"}:
+            self._text_context = tag
+        if tag == "svg" or self._svg_stack:
+            if len(fields) != len(attrs):
+                self._svg_invalid = True
+            self.svg_nodes.append((tag, fields))
+            self._svg_stack.append(tag)
+        elif tag == "div":
+            self._wrapper_count += 1
+            if set(fields) - {"class"} - _READER_ANNOTATIONS or self._wrapper_count > 1:
+                self._svg_wrapper_invalid = True
+        elif tag == "body":
+            if set(fields) - _READER_ANNOTATIONS:
+                self._svg_wrapper_invalid = True
+        elif tag == "html":
+            if set(fields) & {"style", "hidden"}:
+                self._svg_wrapper_invalid = True
+        elif tag not in {"head", "title", "meta", "base", "link", "script"}:
+            self._svg_wrapper_invalid = True
         identifier = fields.get("id")
         if identifier:
             self.ids.add(identifier)
@@ -305,6 +334,129 @@ class ComponentHTML(HTMLParser):
             if self.base is not None and self.base != href:
                 raise ServiceResponseError("Component has conflicting document bases.")
             self.base = href
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._text_context == tag:
+            self._text_context = None
+        if self._svg_stack:
+            if tag != self._svg_stack[-1]:
+                self._svg_invalid = True
+            else:
+                self._svg_stack.pop()
+
+    def handle_data(self, data: str) -> None:
+        if data.strip() and (self._svg_stack or self._text_context is None):
+            self._non_page_text = True
+
+    def svg_page(self) -> tuple[str, tuple[int, int]]:
+        """Accept only a standalone raster filling a simple SVG viewBox."""
+        error = "Component is not one unambiguous full-page SVG image."
+        if (
+            self._svg_invalid
+            or self._svg_stack
+            or self._svg_wrapper_invalid
+            or self._non_page_text
+            or self._text_context is not None
+            or self.images
+            or len(self.svg_images) != 1
+            or [tag for tag, _ in self.svg_nodes] != ["svg", "image"]
+        ):
+            raise ServiceResponseError(error)
+        svg, image = (attributes for _, attributes in self.svg_nodes)
+        if (
+            set(svg)
+            - {
+                "xmlns",
+                "xmlns:xlink",
+                "version",
+                "width",
+                "height",
+                "viewbox",
+                "preserveaspectratio",
+            }
+            - _READER_ANNOTATIONS
+            or set(image)
+            - {
+                "xmlns",
+                "xmlns:xlink",
+                "href",
+                "xlink:href",
+                "width",
+                "height",
+                "x",
+                "y",
+                "preserveaspectratio",
+            }
+            - _READER_ANNOTATIONS
+        ):
+            raise ServiceResponseError("SVG page has unsupported rendering attributes.")
+        viewbox = (svg.get("viewbox") or "").split()
+        if (
+            len(viewbox) != 4
+            or viewbox[:2] != ["0", "0"]
+            or not all(re.fullmatch(r"[1-9][0-9]{0,7}", value) for value in viewbox[2:])
+        ):
+            raise ServiceResponseError(error)
+        width, height = (int(value) for value in viewbox[2:])
+        if (
+            svg.get("width") not in {"100%", str(width)}
+            or svg.get("height") not in {"100%", str(height)}
+            or image.get("width") != str(width)
+            or image.get("height") != str(height)
+            or image.get("x", "0") != "0"
+            or image.get("y", "0") != "0"
+            or svg.get("preserveaspectratio", "xMidYMid meet") not in {"xMidYMid", "xMidYMid meet"}
+            or image.get("preserveaspectratio", "xMidYMid meet")
+            not in {"xMidYMid", "xMidYMid meet"}
+            or (
+                image.get("href")
+                and image.get("xlink:href")
+                and image["href"] != image["xlink:href"]
+            )
+        ):
+            raise ServiceResponseError(error)
+        return self.svg_images[0], (width, height)
+
+
+def validate_svg_css(css: str) -> None:
+    """Refuse CSS that could change the rendering of a standalone SVG page.
+
+    Allow only simple layout resets, not an arbitrary browser cascade.
+    """
+    for rule in tinycss2.parse_stylesheet(css, skip_comments=True, skip_whitespace=True):
+        if rule.type == "at-rule" and rule.lower_at_keyword == "charset" and rule.content is None:
+            continue
+        if rule.type != "qualified-rule":
+            raise ServiceResponseError("SVG page uses unsupported stylesheet rules.")
+        for declaration in tinycss2.parse_declaration_list(
+            rule.content, skip_comments=True, skip_whitespace=True
+        ):
+            if declaration.type != "declaration":
+                raise ServiceResponseError("SVG page uses malformed stylesheet declarations.")
+            name = declaration.lower_name
+            value = tinycss2.serialize(declaration.value).strip()
+            if name in {
+                "margin",
+                "padding",
+                "margin-top",
+                "margin-right",
+                "margin-bottom",
+                "margin-left",
+                "padding-top",
+                "padding-right",
+                "padding-bottom",
+                "padding-left",
+            } and re.fullmatch(r"0(?:px|em|%)?(?:\s+0(?:px|em|%)?){0,3}", value):
+                continue
+            # Standalone wrappers contain no text; a zero font size is an
+            # observed publisher reset, not an image transformation.
+            if name == "font-size" and re.fullmatch(r"0(?:px|em|%)?", value):
+                continue
+            if name in {"width", "height"} and value in {"100%", "auto"}:
+                continue
+            if name == "display" and value == "block":
+                continue
+            raise ServiceResponseError("SVG page uses unsupported stylesheet declarations.")
 
 
 # Given component HTML and optional reader key digits, parse the markup and any encoded body.

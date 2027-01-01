@@ -225,8 +225,10 @@ to the exact HTTPS host `odrresources.cachefly.net`; CDN requests carry neither
 Authorization nor Cookie headers. Other destinations remain rejected.
 
 The mapper accepts a single direct XHTML image, including publisher-named
-components without element IDs. The CSS-background path uses a restricted
-parser accepting plain ID selectors and single background URLs. Ambiguous
+components without element IDs, and a standalone SVG raster wrapper with
+matching viewBox geometry and simple CSS resets. The CSS-background path
+uses a restricted parser accepting plain ID selectors and single background
+URLs. Ambiguous
 mappings and conditional page-image rules fail explicitly; it does not
 implement a browser cascade. The component body decoder accepts the observed
 `__bif_cfc0` (base64), `__bif_cfc1` (four-character swap), and

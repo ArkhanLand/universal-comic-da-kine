@@ -249,6 +249,24 @@ the images rendered correctly, page turning worked with RTL mode selected,
 and a two-page spread aligned correctly. RTL mode was selected manually;
 this check does not establish automatic detection of the ComicInfo flag.
 
+### Standalone SVG raster wrappers
+
+Square Enix fixed-layout manga (My Happy Marriage and The Apothecary Diaries)
+were observed on 2027-01-01 using a single SVG image with matching `viewBox`,
+image width/height, and a viewport occupying 100% of the page. Their CSS
+contained zero margin, padding, and font size resets. The previous mapper
+rejected all SVG
+image elements, including these non-composite wrappers.
+
+The supported subset is one standalone SVG with exactly one direct raster
+image, a zero-origin integral viewBox, matching image dimensions, no offsets,
+transforms, overlays, or additional elements, and simple stylesheet layout
+resets. Libby adds `data-loc` and `data-epub-type` annotations to the decoded
+markup; these are not SVG rendering attributes and are allowed explicitly.
+The original raster aspect ratio must match the viewBox to within one pixel
+of rounding. Preserve the original JPEG/PNG bytes; never render or flatten
+SVG artwork or complex compositions. Other SVG structures fail.
+
 ## Exact bytes and verification
 
 Libby fetching optionally overlaps requests through `--workers N` (any
