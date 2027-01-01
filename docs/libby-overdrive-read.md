@@ -125,7 +125,11 @@ Volumes 1 and 2 under these automatic rules.
 For downloads and loan inspections with catalog publisher `Marvel`, UCD can infer spine index 0
 when the fixed-layout spine runs consecutively from `pages/1.xhtml`, every
 `linear` field is absent, landmarks are absent, and a TOC without a cover
-entry starts at `pages/5.xhtml` or `pages/6.xhtml`. Mighty Thor Vol. 5 starts
+entry starts at `pages/5.xhtml` or `pages/6.xhtml`, or starts with Credits at
+`pages/2.xhtml` followed by an issue-numbered chapter at `pages/3.xhtml`.
+Ms. Marvel (2014), Volume 1 (title `4455653`) matches the latter pattern;
+the user confirmed its first component is the cover.
+Mighty Thor Vol. 5 starts
 on page 5, while Vol. 4 starts on page 6. The capture records `cover_index: 0` and
 `cover_source: "inferred"` under `interpretation`. The separate `cover.front`
 thumbnail plays no role in this decision.
@@ -266,6 +270,29 @@ markup; these are not SVG rendering attributes and are allowed explicitly.
 The original raster aspect ratio must match the viewBox to within one pixel
 of rounding. Preserve the original JPEG/PNG bytes; never render or flatten
 SVG artwork or complex compositions. Other SVG structures fail.
+
+### Static CSS spread with hidden magnification aids
+
+A 375-component fixed-layout graphic novel (Bloom, title ID `4530198`) had
+340 components without an ordinary inline image or filename-based element ID.
+Every one of those components had a single `div.spread.spreadNNN` with a
+viewport-sized JPEG background. Optional magnification panels were hidden
+by `display: none`, and the OCR trigger text was transparent. Every panel
+background referenced the same JPEG as the normal reading view. One component
+wrapped its spread in an additional plain div. The shared `body > div`
+rule establishes a relative container at the viewport dimensions. A direct
+spread takes absolute position from its more-specific class rule.
+
+The restricted spread mapper requires an explicit reader viewport, matching
+body and spread CSS dimensions, a full-size non-repeating raster, and
+unambiguous selectors and declarations. It accepts only the observed markup
+and neutral layout of visible overlay elements; additional visible artwork,
+text, conflicting styles, or distinct zoom images fail. It does not recreate
+interactive magnification or searchable text. The accepted raster must be an
+opaque JPEG with matching aspect ratio (allowing one pixel of rounding).
+Its source bytes remain intact, and `css_viewport` records the validated
+viewport dimensions in the capture manifest. Complex CSS compositions still
+require an explicit rendering policy.
 
 ## Exact bytes and verification
 
@@ -840,6 +867,51 @@ original safe asset paths, reading order, properties, and fetch times. This
 layout is a usability decision, not a general Repository schema or a change
 to the distinction between source objects and logical Pages. Credentials never
 belong in the asset cache.
+
+### Explicitly empty fixed-layout pages
+
+Some publications include a blank spine component rather than a blank
+raster image. Preserve the spine entry and its source markup. Accept only
+the observed empty body/div structure with matching component identity,
+bounded integer viewport, no inline rendering or extra scripts, and
+stylesheet rules proven not to paint visible content. Ignore font-face
+declarations because no text is present; reject uncertain selectors,
+conditional styling or visible decorations. The static output policy uses
+a white RGB PNG at the declared viewport size. Record the viewport, canvas
+color and derivation kind in the asset association; the generated object has
+no original image source path. It participates in ordinary page ordering
+and pagination. Blank cover candidates remain errors.
+
+### Publication document capture
+
+Allocate a capture before component mapping, and retain catalog/reader
+projections even when mapping or image acquisition fails. The capture
+manifest's `source_documents` path identifies its per-fetch component and
+stylesheet receipts. Component receipts identify the original spine path
+and index, delivery path without query or host, separately stored decoded
+body (when present), and the shared stylesheet receipts resolved for that
+component. Successfully fetched components are retained by their workers
+even if an earlier component prevents the ordered mapper from continuing.
+
+Document objects live in `shards/source-objects`, addressed by SHA-256 of
+the saved bytes. Receipts record the source response/body hash and size, the
+stored hash/size, and whether the representation is original or sanitized
+UTF-8. Source documents preserve magnification tags, OCR text, accessibility
+attributes, viewport and positioning rules independently of CBZ. Preserve
+unchanged bytes including encoding; for sanitized UTF-8, the receipt takes
+precedence over any original encoding declaration in the markup. Exclude
+reader scripts, event handlers, and recognized authorization-bearing URL
+components rather than retaining executable session envelopes. These
+objects are archival data, not safe-to-execute local web pages.
+
+This retains what the adapter successfully acquires; it does not crawl all
+referenced dependencies (for example fonts or alternate graphics), continue
+mapping after a failure, or promise reconstruction of a complete EPUB.
+Existing captures without `source_documents` remain valid historical
+captures; re-acquisition appends a new manifest and receipts, deduplicating
+identical stored bytes. Neither refresh nor overwrite removes prior captures.
+An existing CBZ still skips acquisition unless overwrite or a different
+destination is selected.
 
 SHA-256 identifies the exact stored bytes independently of the acquisition
 URL, card, or session. A provider lookup is a separate association used to

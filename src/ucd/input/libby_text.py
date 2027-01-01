@@ -7,12 +7,14 @@ See THIRD_PARTY_NOTICES.md.
 import base64
 import json
 import re
+from collections.abc import Callable
 from html.parser import HTMLParser
 from typing import Any
 
 import tinycss2  # type: ignore[import-untyped]
 
 from ucd.exceptions import ServiceResponseError
+from ucd.input.libby_spreads import BodyShape
 from ucd.text import document_text
 
 # Restricted string-array reader: accepts quoted JS strings, never expressions.
@@ -283,6 +285,7 @@ class ComponentHTML(HTMLParser):
         # Keep these references transient, like stylesheet and base URLs.
         self.images: list[str] = []
         self.svg_images: list[str] = []
+        self.body_shape = BodyShape()
         self.svg_nodes: list[tuple[str, dict[str, str | None]]] = []
         self._svg_stack: list[str] = []
         self._svg_invalid = False
@@ -290,11 +293,24 @@ class ComponentHTML(HTMLParser):
         self._text_context: str | None = None
         self._wrapper_count = 0
         self._svg_wrapper_invalid = False
+        self._blank_invalid = False
+        self._script_count = 0
+        self._decoded_body = False
 
     # Given a tag name and attribute pairs, record IDs, image references, stylesheets and the
     # document base on this parser. Return None.
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.body_shape.start(tag, attrs)
         fields = dict(attrs)
+        if tag == "script":
+            self._script_count += 1
+        if (
+            tag not in {"html", "head", "title", "meta", "base", "link", "script", "body", "div"}
+            or (tag == "html" and set(fields) & {"class", "id", "style", "hidden"})
+            or any(name.startswith("on") for name in fields)
+            or (tag == "meta" and (fields.get("http-equiv") or "").lower() == "refresh")
+        ):
+            self._blank_invalid = True
         if tag in {"title", "script", "style"}:
             self._text_context = tag
         if tag == "svg" or self._svg_stack:
@@ -336,6 +352,7 @@ class ComponentHTML(HTMLParser):
             self.base = href
 
     def handle_endtag(self, tag: str) -> None:
+        self.body_shape.end(tag)
         if self._text_context == tag:
             self._text_context = None
         if self._svg_stack:
@@ -345,8 +362,46 @@ class ComponentHTML(HTMLParser):
                 self._svg_stack.pop()
 
     def handle_data(self, data: str) -> None:
+        if data.strip() and self._text_context is None:
+            self.body_shape.text()
         if data.strip() and (self._svg_stack or self._text_context is None):
             self._non_page_text = True
+
+    def is_blank_page(self, key: str) -> bool:
+        """Recognize exactly one empty body div with the component identity."""
+        shape = self.body_shape
+        if (
+            self._blank_invalid
+            or self._non_page_text
+            or shape.invalid
+            or shape.stack
+            or self._script_count != int(self._decoded_body)
+        ):
+            return False
+        nodes = shape.nodes
+        # The known encoded delivery wrapper may contain an empty outer body.
+        # Only its decoded body is the actual page.
+        if len(nodes) == 3 and self._decoded_body:
+            outer = nodes[0]
+            if outer.tag != "body" or outer.children or outer.text or outer.attrs:
+                return False
+            nodes = nodes[1:]
+        if len(nodes) != 2:
+            return False
+        body, page = nodes
+        return (
+            body.tag == "body"
+            and body.parent is None
+            and len(body.children) == 1
+            and not body.text
+            and not (set(body.attrs) - _READER_ANNOTATIONS)
+            and page.tag == "div"
+            and not page.children
+            and not page.text
+            and page.identifier == key
+            and page.classes == {key}
+            and not (set(page.attrs) - {"id", "class"} - _READER_ANNOTATIONS)
+        )
 
     def svg_page(self) -> tuple[str, tuple[int, int]]:
         """Accept only a standalone raster filling a simple SVG viewBox."""
@@ -461,7 +516,12 @@ def validate_svg_css(css: str) -> None:
 
 # Given component HTML and optional reader key digits, parse the markup and any encoded body.
 # Return the populated ComponentHTML parser.
-def component_html(html: str, kdigits: Any = None) -> ComponentHTML:
+def component_html(
+    html: str,
+    kdigits: Any = None,
+    *,
+    decoded_body: Callable[[bytes, str], None] | None = None,
+) -> ComponentHTML:
     """Decode known component envelopes as data, never executing reader JS.
 
     cfc0 is base64, cfc1 swaps four-character groups, and cfc3 applies
@@ -508,7 +568,11 @@ def component_html(html: str, kdigits: Any = None) -> ComponentHTML:
                         code = code % 126 + 32
                 output.append(chr(code))
             blob = "".join(output)
-        decoded = document_text(base64.b64decode(blob, validate=True), kind="html")
+        data = base64.b64decode(blob, validate=True)
+        decoded = document_text(data, kind="html")
+        if decoded_body is not None:
+            decoded_body(data, decoded)
+        parsed._decoded_body = True
         parsed.feed(decoded)
     except (ValueError, LookupError):
         raise ServiceResponseError("Cannot decode fixed-layout component markup.") from None

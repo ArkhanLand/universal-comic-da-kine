@@ -42,10 +42,11 @@ from ucd.download.cache import cache_root
 from ucd.download.images import ImageCache, _atomic_write
 from ucd.download.pagination import _infer_page_numbers
 from ucd.download.parallel import fetch_ordered
-from ucd.exceptions import InvalidComicInputError, ServiceResponseError
+from ucd.exceptions import InvalidComicInputError, ServiceResponseError, UnavailableError
 from ucd.input.base import InputAdapter, MetadataCallback, ProgressCallback
 from ucd.input.libby_assets import Asset, download_image, map_assets
 from ucd.input.libby_overdrive_read import OverDriveReadClient, ReadRendition
+from ucd.input.libby_sources import SourceCapture
 from ucd.models import Creator, DownloadedImageFile, Page, Pages, PartialDate, Publication
 
 
@@ -343,6 +344,18 @@ class LibbyOverDriveReadAdapter(InputAdapter):
         if self.title_ready:
             self.title_ready(metadata["title"])
 
+        capture = uuid4().hex
+        sources = safe_metadata(catalog, rendition.openbook)
+        try:
+            rendition.summary()
+        except (ServiceResponseError, UnavailableError):
+            # Validation failure is an interpretation failure, not a reason
+            # to discard metadata already acquired from the source.
+            self._write_capture(
+                title_id, metadata["title"], capture, [], complete=False, sources=sources
+            )
+            raise
+
         # Let the caller skip an existing output before acquiring images.
         if metadata_ready:
             metadata_ready(metadata["title"], None, None)
@@ -353,11 +366,23 @@ class LibbyOverDriveReadAdapter(InputAdapter):
         mapping = (
             partial(self.mapping_progress, metadata["title"]) if self.mapping_progress else None
         )
-        assets = map_assets(reader, rendition, progress=mapping, workers=self.workers)
+        source_capture = SourceCapture(self.root / title_id, capture)
+        self._write_capture(
+            title_id,
+            metadata["title"],
+            capture,
+            [],
+            complete=False,
+            inferred_cover=rendition.inferred_cover,
+            sources=sources,
+        )
+        assets = map_assets(
+            reader, rendition, progress=mapping, workers=self.workers, capture=source_capture
+        )
 
         # 3. Keep exact originals and a receipt for each successful fetch.
-        pages, capture, records = self._acquire_images(
-            title_id, metadata["title"], reader, rendition, assets, progress
+        pages, records = self._acquire_images(
+            title_id, metadata["title"], reader, rendition, assets, progress, capture, sources
         )
 
         # 4. Apply the shared pagination policy and explicit reader direction.
@@ -384,7 +409,7 @@ class LibbyOverDriveReadAdapter(InputAdapter):
             records,
             complete=True,
             inferred_cover=rendition.inferred_cover,
-            sources=safe_metadata(catalog, rendition.openbook),
+            sources=sources,
         )
 
         return publication
@@ -422,7 +447,10 @@ class LibbyOverDriveReadAdapter(InputAdapter):
 
         self.status("Decoding metadata…")
         rendition = reader.fetch_openbook(
-            passport, cover_index=self.cover_index, publisher=catalog_publisher(catalog)
+            passport,
+            cover_index=self.cover_index,
+            publisher=catalog_publisher(catalog),
+            validate=False,
         )
 
         return catalog, rendition
@@ -435,13 +463,13 @@ class LibbyOverDriveReadAdapter(InputAdapter):
         rendition: ReadRendition,
         assets: list[Asset],
         progress: ProgressCallback | None,
-    ) -> tuple[Pages, str, list[dict[str, Any]]]:
+        capture: str,
+        sources: dict[str, Any],
+    ) -> tuple[Pages, list[dict[str, Any]]]:
         """Acquire images in spine order; keep partial receipts on failure."""
         title_dir = self.root / title_id
         image_cache = ImageCache(title_dir)
         origin = f"https://{urlsplit(rendition.web_url).hostname}"
-        capture = uuid4().hex
-
         records: list[dict[str, Any]] = []
         inferred_cover = rendition.inferred_cover
         narrative: list[Page] = []
@@ -465,7 +493,11 @@ class LibbyOverDriveReadAdapter(InputAdapter):
                     # No network-saving reuse until rendition/path stability is
                     # verified across sessions. SHA-256 still deduplicates
                     # objects.
-                    key = json.dumps([self.name, title_id, capture, asset.path])
+                    key = json.dumps(
+                        [self.name, title_id, capture, "derived-blank", asset.component]
+                        if asset.blank_viewport is not None
+                        else [self.name, title_id, capture, asset.path]
+                    )
 
                     def ready(image: DownloadedImageFile = downloaded) -> DownloadedImageFile:
                         return image
@@ -504,6 +536,7 @@ class LibbyOverDriveReadAdapter(InputAdapter):
                         records,
                         complete=False,
                         inferred_cover=inferred_cover,
+                        sources=sources,
                     )
 
                     if progress:
@@ -512,7 +545,7 @@ class LibbyOverDriveReadAdapter(InputAdapter):
         if cover is None:
             raise ServiceResponseError("Acquisition did not produce the required full cover.")
 
-        return Pages(cover, tuple(narrative)), capture, records
+        return Pages(cover, tuple(narrative)), records
 
     @staticmethod
     def _asset_record(
@@ -537,8 +570,17 @@ class LibbyOverDriveReadAdapter(InputAdapter):
             content_type=image.content_type,
             mode=image.mode,
         )
+        if asset.blank_viewport is not None:
+            record.pop("source_path")
+            record["derivation"] = {
+                "kind": "blank-page",
+                "viewport": list(asset.blank_viewport),
+                "canvas_color": "#ffffff",
+            }
         if asset.svg_viewbox is not None:
             record["svg_viewbox"] = list(asset.svg_viewbox)
+        if asset.css_viewport is not None:
+            record["css_viewport"] = list(asset.css_viewport)
         return record
 
     def _write_capture(
@@ -559,6 +601,7 @@ class LibbyOverDriveReadAdapter(InputAdapter):
             title_id=title_id,
             title=title,
             assets=records,
+            source_documents=f"source-captures/{capture}",
         )
 
         if sources is not None:
@@ -571,6 +614,8 @@ class LibbyOverDriveReadAdapter(InputAdapter):
         elif inferred_cover:
             manifest["interpretation"] = {"cover_index": 0, "cover_source": "inferred"}
 
+        # Even metadata-only captures have a valid, empty document directory.
+        (self.root / title_id / "source-captures" / capture).mkdir(parents=True, exist_ok=True)
         destination = self.root / title_id / "captures" / f"{capture}.json"
         data = json.dumps(manifest, indent=2).encode("utf-8")
         _atomic_write(destination, data)
