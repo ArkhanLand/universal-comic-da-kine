@@ -97,6 +97,7 @@ class Library:
     key: str
     name: str
     website_id: str
+    ils_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -216,6 +217,8 @@ class LibbyClient:
             path = urlsplit(url).path
             if path == "/chip":
                 step = "session creation/renewal"
+            elif path.startswith("/auth/forms/"):
+                step = "library authentication-form discovery"
             elif path.startswith("/auth/link/"):
                 step = "library-card verification"
             elif path == "/chip/sync":
@@ -260,6 +263,52 @@ class LibbyClient:
             website_id=_identifier(data.get("websiteId")),
         )
 
+    def resolve_ils(self, library: Library) -> str:
+        """Select the advertised ILS form, not the catalog lookup slug."""
+        data = self._request("GET", f"{API}/auth/forms/{quote(library.website_id, safe='')}")
+        if _identifier(data.get("websiteId")) != library.website_id:
+            raise ServiceResponseError("Libby returned forms for a different library.")
+        forms = data.get("forms")
+        if not isinstance(forms, list):
+            raise ServiceResponseError("Libby returned invalid library authentication forms.")
+        by_name: dict[str, dict[str, Any]] = {}
+        for form in forms:
+            if not isinstance(form, dict):
+                raise ServiceResponseError("Libby returned an invalid authentication form.")
+            name = form.get("ilsName")
+            if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", name):
+                raise ServiceResponseError("Libby returned an invalid ILS identifier.")
+            if name in by_name:
+                raise ServiceResponseError("Libby returned duplicate ILS identifiers.")
+            by_name[name] = form
+
+        selected = library.ils_name
+        if selected is None:
+            if library.key in by_name:
+                selected = library.key
+            elif len(by_name) == 1:
+                selected = next(iter(by_name))
+        if selected is None or selected not in by_name:
+            choices = ", ".join(sorted(by_name))
+            if not choices:
+                raise LibbyAuthenticationError("Libby returned no library authentication forms.")
+            raise LibbyAuthenticationError(
+                f"Select a library authentication form with --ils-name. Choices: {choices}."
+            )
+        form = by_name[selected]
+        local = form.get("local")
+        username = local.get("username") if isinstance(local, dict) else None
+        if (
+            form.get("type") != "Local"
+            or not isinstance(username, dict)
+            or username.get("enabled") is not True
+            or form.get("alwaysRequireCaptcha") is True
+        ):
+            raise LibbyAuthenticationError(
+                "The selected library requires an unsupported authentication flow."
+            )
+        return selected
+
     def sync(self, session: Session) -> dict[str, Any]:
         data = self._request("GET", f"{API}/chip/sync", identity=session.identity)
         if data.get("result") != "synchronized" or not isinstance(data.get("loans"), list):
@@ -277,6 +326,8 @@ class LibbyClient:
             ):
                 self.sync(cached)  # Rejected credentials are a hard failure, not a silent retry.
                 return cached
+        self.progress("Resolving library authentication form…")
+        ils_name = self.resolve_ils(library)
         params = {"c": f"d:{self.client_version}", "s": "0"}
         self.progress("Creating Libby session…")
         primary = self._request("POST", f"{API}/chip", params=params)
@@ -287,7 +338,7 @@ class LibbyClient:
             f"{API}/auth/link/{quote(library.website_id, safe='')}",
             identity=primary_identity,
             body={
-                "ils": library.key,
+                "ils": ils_name,
                 "username": credentials.card_number,
                 "password": credentials.pin,
             },
@@ -478,6 +529,11 @@ class ConnectionStore:
                 for item in data["connections"]
             ]
             for connection in connections:
+                if connection.library.ils_name is not None and (
+                    not isinstance(connection.library.ils_name, str)
+                    or not re.fullmatch(r"[A-Za-z0-9_-]+", connection.library.ils_name)
+                ):
+                    raise ValueError
                 if not all(
                     isinstance(value, str) and value
                     for value in (

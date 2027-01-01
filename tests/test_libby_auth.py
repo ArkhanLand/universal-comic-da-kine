@@ -25,6 +25,26 @@ from ucd.exceptions import ServiceResponseError, UnavailableError
 
 LIBRARY = Library("phoenix", "Phoenix Public Library", "123")
 CHIP_ID = "a1b2c3d4-1234-1234-1234-123456789abc"
+SFPL = Library("sfpl", "San Francisco Public Library", "372")
+
+
+def auth_forms(*names, website_id=123, **changes):
+    return {
+        "websiteId": website_id,
+        "forms": [
+            {
+                "type": "Local",
+                "ilsName": name,
+                "local": {
+                    "username": {"enabled": True},
+                    "password": {"enabled": True},
+                },
+                "alwaysRequireCaptcha": False,
+                **changes,
+            }
+            for name in names
+        ],
+    }
 
 
 def identity(*, expiry=None, cards=None):
@@ -72,10 +92,19 @@ class MemorySecrets:
     ],
     ids=["full", "minimal", "alias"],
 )
-def test_card_bootstrap(cards):
+@pytest.mark.parametrize(
+    ("library", "forms", "ils"),
+    [
+        (LIBRARY, auth_forms("phoenix", "county"), "phoenix"),
+        (SFPL, auth_forms("sanfran", website_id=372), "sanfran"),
+    ],
+    ids=["phoenix", "sfpl"],
+)
+def test_card_bootstrap(cards, library, forms, ils):
     requests = []
     token = identity(cards=cards)
     responses = [
+        forms,
         {"identity": "primary", "chip": CHIP_ID},
         {},
         {"identity": token, "chip": CHIP_ID},
@@ -88,30 +117,80 @@ def test_card_bootstrap(cards):
         return httpx.Response(200, json=responses.pop(0))
 
     client = LibbyClient(httpx.Client(transport=httpx.MockTransport(handler)))
-    session = client.authenticate(LIBRARY, Credentials("card-number", "pin-secret"))
+    session = client.authenticate(library, Credentials("card-number", "pin-secret"))
     assert session == Session(token, "card-id")
     assert [(r.method, r.url.path) for r in requests] == [
+        ("GET", f"/auth/forms/{library.website_id}"),
         ("POST", "/chip"),
-        ("POST", "/auth/link/123"),
+        ("POST", f"/auth/link/{library.website_id}"),
         ("POST", "/chip"),
         ("GET", "/chip/sync"),
     ]
-    assert json.loads(requests[1].content) == {
-        "ils": "phoenix",
+    assert json.loads(requests[2].content) == {
+        "ils": ils,
         "username": "card-number",
         "password": "pin-secret",
     }
-    assert requests[1].headers["Authorization"] == "Bearer primary"
-    assert "Chrome/149.0.0.0" in requests[1].headers["User-Agent"]
-    assert requests[1].headers["Origin"] == "https://libbyapp.com"
-    assert requests[2].url.params["v"] == "a1b2c3d4"
+    assert "Authorization" not in requests[0].headers
+    assert not requests[0].content
     assert requests[2].headers["Authorization"] == "Bearer primary"
-    assert requests[0].headers["Accept-Language"] == "bh"
-    assert requests[2].headers["Accept-Language"] == "ir"
-    assert "Accept-Language" not in requests[1].headers
-    assert requests[3].headers["Authorization"] == f"Bearer {token}"
+    assert "Chrome/149.0.0.0" in requests[2].headers["User-Agent"]
+    assert requests[2].headers["Origin"] == "https://libbyapp.com"
+    assert requests[3].url.params["v"] == "a1b2c3d4"
+    assert requests[3].headers["Authorization"] == "Bearer primary"
+    assert requests[1].headers["Accept-Language"] == "bh"
+    assert requests[3].headers["Accept-Language"] == "ir"
+    assert "Accept-Language" not in requests[2].headers
+    assert requests[4].headers["Authorization"] == f"Bearer {token}"
     assert "pin-secret" not in repr(Credentials("card-number", "pin-secret", session))
     assert token not in repr(session)
+
+
+def test_explicit_ils_selection():
+    client = LibbyClient(
+        httpx.Client(
+            transport=httpx.MockTransport(
+                lambda r: httpx.Response(200, json=auth_forms("phoenix", "county"))
+            )
+        )
+    )
+    assert client.resolve_ils(replace(LIBRARY, ils_name="county")) == "county"
+
+
+@pytest.mark.parametrize(
+    ("forms", "message"),
+    [
+        (auth_forms("city", "county"), "--ils-name"),
+        (auth_forms(), "no library authentication forms"),
+        (auth_forms("phoenix", alwaysRequireCaptcha=True), "unsupported authentication"),
+        (auth_forms("phoenix", type="OAuth"), "unsupported authentication"),
+    ],
+    ids=["ambig", "none", "captcha", "oauth"],
+)
+def test_reject_unsupported_ils(forms, message):
+    requests = []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(200, json=forms)
+
+    client = LibbyClient(httpx.Client(transport=httpx.MockTransport(handler)))
+    with pytest.raises(LibbyAuthenticationError, match=message):
+        client.authenticate(LIBRARY, Credentials("number", "pin"))
+    assert [r.url.path for r in requests] == ["/auth/forms/123"]
+
+
+@pytest.mark.parametrize(
+    "forms",
+    [auth_forms("phoenix", website_id=372), auth_forms("phoenix", "phoenix")],
+    ids=["wrong-library", "duplicate"],
+)
+def test_invalid_ils_forms(forms):
+    client = LibbyClient(
+        httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(200, json=forms)))
+    )
+    with pytest.raises(ServiceResponseError):
+        client.resolve_ils(LIBRARY)
 
 
 @pytest.mark.parametrize("status", [401, 403])
@@ -381,6 +460,26 @@ def test_init_saves_on_success(tmp_path, monkeypatch):
     assert "pin-secret" not in result.output
 
 
+def test_init_explicit_ils_saved(tmp_path, monkeypatch):
+    store = ConnectionStore(tmp_path / "config.json", MemorySecrets())
+    monkeypatch.setattr("ucd.auth.libby.system_secret_store", lambda: store.secrets)
+    monkeypatch.setattr("ucd.auth.libby.config_path", lambda: store.path)
+    monkeypatch.setattr(LibbyClient, "resolve_library", lambda self, key: LIBRARY)
+
+    def authenticate(self, library, credentials):
+        assert library.ils_name == "county"
+        return Session(identity(), "card-id")
+
+    monkeypatch.setattr(LibbyClient, "authenticate", authenticate)
+    result = CliRunner().invoke(
+        app,
+        ["init", "--service", "libby-overdrive", "--ils-name", "county"],
+        input="phoenix\nnumber\npin\n",
+    )
+    assert result.exit_code == 0, result.output
+    assert store.connections()[0].library.ils_name == "county"
+
+
 def test_init_failure_not_saved(tmp_path, monkeypatch):
     store = ConnectionStore(tmp_path / "config.json", MemorySecrets())
     monkeypatch.setattr("ucd.auth.libby.system_secret_store", lambda: store.secrets)
@@ -402,6 +501,7 @@ def test_init_failure_not_saved(tmp_path, monkeypatch):
 def test_expired_session_renewal(monkeypatch):
     calls = []
     responses = [
+        auth_forms("phoenix"),
         {"identity": "primary", "chip": CHIP_ID},
         {},
         {"identity": identity(), "chip": CHIP_ID},
@@ -415,7 +515,7 @@ def test_expired_session_renewal(monkeypatch):
     client = LibbyClient(httpx.Client(transport=httpx.MockTransport(handler)))
     old = Session(identity(expiry=0), "card-id")
     assert client.authenticate(LIBRARY, Credentials("number", "pin", old)) != old
-    assert calls[0] == "/chip"
+    assert calls[:2] == ["/auth/forms/123", "/chip"]
 
 
 def test_client_upgrade_error():
@@ -567,10 +667,11 @@ def test_transport_errors(failure, expected):
     ("path", "step"),
     [
         ("/chip", "session creation/renewal"),
+        ("/auth/forms/123", "library authentication-form discovery"),
         ("/auth/link/123", "library-card verification"),
         ("/chip/sync", "saved-session verification"),
     ],
-    ids=["create", "link", "sync"],
+    ids=["create", "forms", "link", "sync"],
 )
 def test_auth_error_context(path, step):
     client = LibbyClient(
@@ -606,6 +707,7 @@ def test_unknown_auth_result():
 )
 def test_reject_ambiguous_cards(cards):
     responses = [
+        auth_forms("phoenix"),
         {"identity": "primary", "chip": CHIP_ID},
         {},
         {"identity": identity(cards=cards), "chip": CHIP_ID},
@@ -689,6 +791,7 @@ def test_api_cookie_isolation():
 
 def test_version_renewal():
     responses = [
+        auth_forms("phoenix"),
         {"identity": "primary", "chip": CHIP_ID},
         {},
         {"identity": identity(), "chip": CHIP_ID},
@@ -703,8 +806,9 @@ def test_version_renewal():
     client = LibbyClient(httpx.Client(transport=httpx.MockTransport(handler)))
     old = Session(identity(), "card-id", "22.0.2")
     renewed = client.authenticate(LIBRARY, Credentials("number", "pin", old))
-    assert requests[0].url.path == "/chip"
-    assert requests[0].url.params["c"] == "d:22.1.2"
+    assert requests[0].url.path == "/auth/forms/123"
+    assert requests[1].url.path == "/chip"
+    assert requests[1].url.params["c"] == "d:22.1.2"
     assert renewed.client_version == "22.1.2"
 
 

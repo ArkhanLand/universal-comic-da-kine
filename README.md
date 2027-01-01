@@ -138,7 +138,9 @@ ucd list-loans --service libby-overdrive
 ucd download --service libby-overdrive TITLE_ID --output-dir ./comics
 ```
 
-`--library-card NAME` selects one saved card. UCD never borrows
+`--library-card NAME` selects one saved card. If setup reports multiple
+authentication forms with no matching library key, rerun `ucd init` with
+`--ils-name NAME` using an advertised ILS identifier. UCD never borrows
 automatically.
 
 Other Libby formats and unsupported page mappings fail explicitly. Images
