@@ -5,10 +5,10 @@ map_assets() fetches each component, decodes its HTML body, and connects the
 expected page element to its stylesheet's background image. It validates the
 complete mapping before download_image() is allowed to acquire an original.
 
-The parser supports a single inline XHTML image or the observed page-element
-background convention with plain CSS ID selectors. It does not render pages
-or implement a browser cascade;
-ambiguous mappings fail rather than producing a guessed publication. Reader
+The parser supports a single inline XHTML image, a standalone full-page
+SVG raster wrapper, or the observed page-element background convention
+with plain CSS ID selectors. It does not render pages or implement a browser
+cascade; ambiguous mappings fail rather than producing a guessed publication. Reader
 URLs and component authorization remain ephemeral. Image redirects may use
 the explicitly allowed asset CDN; documents stay on the reader origin.
 """
@@ -27,7 +27,7 @@ from PIL import Image, UnidentifiedImageError
 from ucd.download.parallel import fetch_ordered
 from ucd.exceptions import ServiceResponseError
 from ucd.input.libby_overdrive_read import OverDriveReadClient, ReadRendition
-from ucd.input.libby_text import ComponentHTML, component_html, css_images
+from ucd.input.libby_text import ComponentHTML, component_html, css_images, validate_svg_css
 from ucd.models import DownloadedImageFile
 from ucd.text import response_text
 
@@ -41,6 +41,7 @@ class Asset:
     role: str
     path: str
     url: str = field(repr=False)
+    svg_viewbox: tuple[int, int] | None = None
 
 
 def _component_keys(spine: list[dict[str, Any]]) -> set[str]:
@@ -122,6 +123,8 @@ def map_assets(
     # raw landmark/linear fields independently during image mapping.
     origin = f"https://{urlsplit(rendition.web_url).hostname}"
     styles: dict[str, dict[str, str]] = {}
+    stylesheet_text: dict[str, str] = {}
+    svg_validated: set[str] = set()
     keys = _component_keys(spine)
 
     assets = []
@@ -145,11 +148,18 @@ def map_assets(
 
             # A single img is a direct document-to-image association. Do not
             # assume it has an ID, or a name matching the component filename.
-            # Multiple images or SVG compositions need a separate rendering policy.
-            if len(document.images) > 1 or document.svg_images:
-                raise ServiceResponseError("Component is not one unambiguous inline page image.")
-
-            inline = {urljoin(base, source) for source in document.images}
+            # A standalone SVG wrapper may be reduced only when its image
+            # exactly fills the viewBox. Compositions remain unsupported.
+            svg_viewbox = None
+            if document.svg_nodes or document.svg_images:
+                source, svg_viewbox = document.svg_page()
+                inline = {urljoin(base, source)}
+            else:
+                if len(document.images) > 1:
+                    raise ServiceResponseError(
+                        "Component is not one unambiguous inline page image."
+                    )
+                inline = {urljoin(base, source) for source in document.images}
 
             # CSS backgrounds still require the observed filename-to-element
             # binding. An inline image does not need that CSS-specific convention.
@@ -164,10 +174,14 @@ def map_assets(
                     if "text/css" not in response.headers.get("Content-Type", ""):
                         raise ServiceResponseError("Expected a reader stylesheet.")
                     css = response_text(response, kind="css")
+                    stylesheet_text[stylesheet] = css
                     styles[stylesheet] = {
                         name: urljoin(stylesheet, ref)
                         for name, ref in css_images(css, keys).items()
                     }
+                if svg_viewbox is not None and stylesheet not in svg_validated:
+                    validate_svg_css(stylesheet_text[stylesheet])
+                    svg_validated.add(stylesheet)
                 if key in document.ids and key in styles[stylesheet]:
                     mapped.add(styles[stylesheet][key])
 
@@ -185,7 +199,7 @@ def map_assets(
             if not re.fullmatch(r"/(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+", path):
                 raise ServiceResponseError("Image has an unsupported source path.")
 
-            assets.append(Asset(original, index, roles[index], path, image_url))
+            assets.append(Asset(original, index, roles[index], path, image_url, svg_viewbox))
             # Report only a fully resolved component, including its stylesheet
             # and image association. This phase fetches documents, not images.
             if progress:
@@ -217,6 +231,13 @@ def download_image(
             mode = image.mode
     except (OSError, ValueError, UnidentifiedImageError):
         raise ServiceResponseError("Reader returned an invalid image.") from None
+
+    if asset.svg_viewbox is not None:
+        vw, vh = asset.svg_viewbox
+        # Aspect-ratio differences beyond a single source pixel would
+        # make the viewport crop, distort, or letterbox the original.
+        if abs(width * vh - height * vw) > max(vw, vh):
+            raise ServiceResponseError("SVG page image disagrees with its viewBox aspect ratio.")
 
     filename = filename.with_suffix(expected[content_type][1])
     filename.write_bytes(response.content)

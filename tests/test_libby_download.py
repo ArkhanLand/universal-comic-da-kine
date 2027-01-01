@@ -602,6 +602,95 @@ class InlineServer(Server):
         return super().handle(request)
 
 
+class SVGServer(InlineServer):
+    """A standalone raster filling an SVG viewport, as observed in manga."""
+
+    def __init__(self):
+        super().__init__()
+        self.svg_open = (
+            '<svg version="1.1" width="100%" height="100%" viewBox="0 0 100 150" data-loc="9">'
+        )
+        self.image_attrs = 'width="100" height="150" data-loc="10"'
+        self.svg_extra = ""
+        self.wrapper_extra = ""
+        self.svg_css = (
+            '@charset "UTF-8"; html, body, div {margin: 0; padding: 0; font-size: 0} '
+            "svg {margin: 0; padding: 0}"
+        )
+
+    def handle(self, request):
+        if request.url.path in self.component_images:
+            response = super().handle(request)
+            name = self.component_images[request.url.path]
+            encoded = (
+                '<body data-epub-type="cover" data-loc="7"><div class="main" data-loc="8">'
+                + self.svg_open
+                + f'<image {self.image_attrs} xlink:href="images/{name}"/>'
+                + self.svg_extra
+                + "</svg>"
+                + self.wrapper_extra
+                + "</div></body>"
+            )
+            blob = base64.b64encode(encoded.encode()).decode()
+            head = response.text.split("<img", 1)[0]
+            return httpx.Response(
+                200, text=head + f'<script>parent.__bif_cfc0(self, "{blob}")</script>'
+            )
+        if request.url.path == "/styles/pages.css":
+            self.calls.append(request)
+            return httpx.Response(200, text=self.svg_css, headers={"Content-Type": "text/css"})
+        return super().handle(request)
+
+
+def test_svg_originals(tmp_path, monkeypatch):
+    server = SVGServer()
+    result = server.adapter(tmp_path, monkeypatch).get_publication("123")
+    assert result.cover.path.read_bytes() == server.images["cover.jpg"]
+    assert [page.path.read_bytes() for page in result.narrative] == [
+        server.images["z.jpg"],
+        server.images["a.jpg"],
+    ]
+    assert [page.numbers for page in result.narrative] == [(1,), (2,)]
+    assert [r.url.path for r in server.calls if r.url.path.endswith(".jpg")] == [
+        "/OEBPS/images/cover.jpg",
+        "/OEBPS/images/z.jpg",
+        "/OEBPS/images/a.jpg",
+    ]
+    capture = json.loads(next(tmp_path.glob("libby-overdrive/123/captures/*.json")).read_text())
+    assert [asset["svg_viewbox"] for asset in capture["assets"]] == [[100, 150]] * 3
+
+
+@pytest.mark.parametrize(
+    ("attribute", "value"),
+    [
+        ("svg_extra", '<path d="M0 0L1 1"/>'),
+        ("svg_extra", '<image width="100" height="150" href="another.jpg"/>'),
+        ("svg_extra", "<text>Overlay</text>"),
+        ("image_attrs", 'width="100" height="130"'),
+        ("image_attrs", 'width="100" height="150" x="1"'),
+        ("image_attrs", 'width="100" height="150" transform="scale(2)"'),
+        ("wrapper_extra", "<p>Additional visible content</p>"),
+        ("svg_css", "svg {transform: rotate(5deg)}"),
+        ("svg_css", ".main {background-image: url(other.jpg)}"),
+    ],
+    ids=["path", "multi", "text", "crop", "offset", "transform", "overlay", "css", "bg"],
+)
+def test_svg_ambiguous(tmp_path, monkeypatch, attribute, value):
+    server = SVGServer()
+    setattr(server, attribute, value)
+    with pytest.raises(ServiceResponseError, match="SVG"):
+        server.adapter(tmp_path, monkeypatch).get_publication("123")
+    assert not any(r.url.path.endswith(".jpg") for r in server.calls)
+
+
+def test_svg_raster_aspect(tmp_path, monkeypatch):
+    server = SVGServer()
+    server.images["cover.jpg"] = jpeg("red", (120, 100))
+    with pytest.raises(ServiceResponseError, match="aspect ratio"):
+        server.adapter(tmp_path, monkeypatch).get_publication("123")
+    assert not list(tmp_path.rglob("*.jpg"))
+
+
 def test_inline_originals(tmp_path, monkeypatch):
     server = InlineServer()
     result = server.adapter(tmp_path, monkeypatch).get_publication("123")

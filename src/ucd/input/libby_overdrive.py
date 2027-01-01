@@ -523,7 +523,7 @@ class LibbyOverDriveReadAdapter(InputAdapter):
         """
         receipt = image_cache.acquisition_path(key)
 
-        return dict(
+        record: dict[str, Any] = dict(
             component=asset.component,
             spine_index=asset.index,
             role=asset.role,
@@ -537,6 +537,9 @@ class LibbyOverDriveReadAdapter(InputAdapter):
             content_type=image.content_type,
             mode=image.mode,
         )
+        if asset.svg_viewbox is not None:
+            record["svg_viewbox"] = list(asset.svg_viewbox)
+        return record
 
     def _write_capture(
         self,
