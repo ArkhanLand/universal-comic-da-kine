@@ -157,7 +157,9 @@ left untouched and do not suppress downloads to the new filenames.
 For fixed-layout Marvel collections with no landmarks, TOC cover, or spine
 linearity fields, UCD infers the first component as the cover only when the
 spine runs consecutively from `pages/1.xhtml` and the TOC starts at
-`pages/5.xhtml` or `pages/6.xhtml`. The capture manifest marks this choice as inferred.
+`pages/5.xhtml` or `pages/6.xhtml`, or starts with Credits on page 2 and
+an issue-numbered chapter on page 3. The capture manifest marks this choice
+as inferred.
 
 If automatic selection fails, first inspect the book in Libby.
 Then use `--cover-index N` to select its zero-based spine component explicitly
@@ -199,8 +201,16 @@ Libby presently fetches images on each acquisition until rendition/path
 stability across sessions is verified. SHA-256 still deduplicates identical
 bytes. Each fetch has its own timestamped receipt, and capture manifests
 record associations and completeness. A failed acquisition retains verified
-objects and receipts. `--refresh` never permits replacing an existing CBZ; use
-`--overwrite` for that. The old `~/.local/share/ucd/marvel` cache is left
+objects and receipts. Libby also retains acquired component markup, decoded
+publisher bodies (including hidden text and magnification geometry), and linked
+stylesheets as source objects, independent of CBZ output. A new acquisition
+appends a capture; earlier captures remain unchanged. Delivery scripts and
+authorization-bearing URL components are excluded from retained documents;
+unchanged publication source bytes are kept exactly. A provably empty
+fixed-layout page is represented by a white PNG at its source viewport,
+with explicit derivation provenance; it is never silently omitted.
+`--refresh` never permits
+replacing an existing CBZ; use `--overwrite` for that. The old `~/.local/share/ucd/marvel` cache is left
 untouched; it is not migrated automatically to the shared root.
 
 ### Reusing Marvel downloads

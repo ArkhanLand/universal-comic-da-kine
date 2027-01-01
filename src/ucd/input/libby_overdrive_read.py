@@ -131,7 +131,17 @@ class ReadRendition:
             if not isinstance(path, str) or not path.strip():
                 return False
         first_path: str = toc[0]["path"]
-        return first_path in ("pages/5.xhtml", "pages/6.xhtml")
+        if first_path in ("pages/5.xhtml", "pages/6.xhtml"):
+            return True
+        # A second observed collection has its credits on page 2 and begins
+        # the narrative on page 3. The user confirmed the preceding cover.
+        return (
+            len(toc) >= 2
+            and first_path == "pages/2.xhtml"
+            and toc[0]["title"].strip().casefold() == "credits"
+            and toc[1]["path"] == "pages/3.xhtml"
+            and re.search(r"#\d+$", toc[1]["title"].strip()) is not None
+        )
 
     def component_roles(self) -> tuple[Literal["cover", "narrative", "nonlinear"], ...]:
         """Resolve roles for inspection, mapping, and page-side selection.
@@ -247,6 +257,7 @@ class OverDriveReadClient:
         *,
         cover_index: int | None = None,
         publisher: str | None = None,
+        validate: bool = True,
     ) -> ReadRendition:
         urls = passport.get("urls")
         web = urls.get("web") if isinstance(urls, dict) else None
@@ -275,5 +286,8 @@ class OverDriveReadClient:
         html = response_text(response, kind="html")
         buid = (parsed.hostname or "").split(".")[0].removeprefix("dewey-")
         rendition = ReadRendition(web, decode_openbook(html, buid), cover_index, publisher)
-        rendition.summary()  # Refuse unsupported or ambiguous structure immediately.
+        # Inspection validates immediately. Ingestion can first preserve its
+        # safe metadata projection even if page-role interpretation fails.
+        if validate:
+            rendition.summary()
         return rendition

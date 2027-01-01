@@ -602,6 +602,112 @@ class InlineServer(Server):
         return super().handle(request)
 
 
+class SpreadServer(InlineServer):
+    """A viewport background with hidden OCR and same-image zoom panels."""
+
+    def __init__(self):
+        super().__init__()
+        for part in self.book["spine"]:
+            part["rendition-viewport"] = {"width": 100, "height": 150}
+        self.extra_markup = ""
+        self.hidden_css = ".mag {display: none; border: 2px solid black}"
+        self.overlay_url = None
+        self.extra_css = ""
+        self.root_width = 100
+        self.wrapper = False
+
+    def handle(self, request):
+        if request.url.path in self.component_images:
+            response = super().handle(request)
+            page = list(self.component_images).index(request.url.path) + 1
+            markup = (
+                f'<div class="spread spread{page:03}" data-loc="8">'
+                f'<div class="spread{page:03}_item1"><div class="mag-trigger">'
+                '<a class="app-amzn-magnify"><p class="hidden-trigger">Synthetic OCR<br/>'
+                "text</p></a></div></div>"
+                f'<div class="mag spread{page:03}_mag1" id="mag1">'
+                f'<div class="spread{page:03}_mag1_image"/></div>' + self.extra_markup + "</div>"
+            )
+            if self.wrapper:
+                markup = f'<div data-loc="7">{markup}</div>'
+            blob = base64.b64encode(('<body data-loc="6">' + markup + "</body>").encode()).decode()
+            head = response.text.split("<img", 1)[0]
+            return httpx.Response(
+                200, text=head + f'<script>parent.__bif_cfc0(self, "{blob}")</script>'
+            )
+        if request.url.path == "/styles/pages.css":
+            self.calls.append(request)
+            css = (
+                "body {width: 100px; height: 150px; margin: 0; border: none}"
+                "body > div {position: relative; overflow: hidden; width: 100px; height: 150px}"
+                f"div.spread {{position: absolute; width: {self.root_width}px; height: 150px; "
+                "top: 0px; left: 0px; background-size: 100px 150px; "
+                "background-repeat: no-repeat; overflow: hidden; background-color: white}"
+                ".hidden-trigger {color: transparent; margin-top: 0em}"
+                ".mag-trigger {width: 100%; height: 100%}"
+                "a {text-decoration: none}"
+                "a.app-amzn-magnify {display: block}" + self.hidden_css + self.extra_css
+            )
+            for page, name in enumerate(self.component_images.values(), 1):
+                css += (
+                    f"div.spread{page:03} {{background-image: url(../images/{name})}}"
+                    f"div.spread{page:03}_item1 {{position: absolute; left: 12px}}"
+                    f"div.spread{page:03}_mag1 {{position: absolute}}"
+                    f"div.spread{page:03}_mag1_image {{background-image: url(../images/"
+                    f"{self.overlay_url or name}); left: -12px}}"
+                )
+            return httpx.Response(200, text=css, headers={"Content-Type": "text/css"})
+        return super().handle(request)
+
+
+@pytest.mark.parametrize("wrapper", [False, True], ids=["direct", "wrapped"])
+def test_css_spread_originals(tmp_path, monkeypatch, wrapper):
+    server = SpreadServer()
+    server.wrapper = wrapper
+    result = server.adapter(tmp_path, monkeypatch).get_publication("123")
+    assert result.cover.path.read_bytes() == server.images["cover.jpg"]
+    assert [p.path.read_bytes() for p in result.narrative] == [
+        server.images["z.jpg"],
+        server.images["a.jpg"],
+    ]
+    assert [r.url.path for r in server.calls if r.url.path.endswith(".jpg")] == [
+        "/images/cover.jpg",
+        "/images/z.jpg",
+        "/images/a.jpg",
+    ]
+    capture = json.loads(next(tmp_path.glob("libby-overdrive/123/captures/*.json")).read_text())
+    assert [asset["css_viewport"] for asset in capture["assets"]] == [[100, 150]] * 3
+
+
+@pytest.mark.parametrize(
+    ("attribute", "value"),
+    [
+        ("extra_markup", "<p>Visible text</p>"),
+        ("hidden_css", ".mag {display: block}"),
+        ("overlay_url", "other.jpg"),
+        ("root_width", 99),
+        ("extra_css", "div.spread {transform: rotate(10deg)}"),
+        ("extra_css", ":not(.absent) {opacity: 0}"),
+        ("extra_css", "body > div {transform: rotate(10deg)}"),
+    ],
+    ids=["text", "visible", "other", "width", "transform", "negation", "container"],
+)
+def test_css_spread_rejects(tmp_path, monkeypatch, attribute, value):
+    server = SpreadServer()
+    setattr(server, attribute, value)
+    with pytest.raises(ServiceResponseError, match="CSS spread"):
+        server.adapter(tmp_path, monkeypatch).get_publication("123")
+    assert not any(r.url.path.endswith(".jpg") for r in server.calls)
+
+
+def test_css_spread_aspect(tmp_path, monkeypatch):
+    server = SpreadServer()
+    server.images["cover.jpg"] = jpeg("red", (120, 100))
+    with pytest.raises(ServiceResponseError, match="viewport-aligned"):
+        server.adapter(tmp_path, monkeypatch).get_publication("123")
+    assert not list(tmp_path.rglob("*.jpg"))
+
+
 class SVGServer(InlineServer):
     """A standalone raster filling an SVG viewport, as observed in manga."""
 
@@ -1202,3 +1308,241 @@ def test_unknown_embedded_charset():
     blob = base64.b64encode(b'<meta charset="unknown-encoding">').decode("ascii")
     with pytest.raises(ServiceResponseError, match="component markup"):
         component_html(f'parent.__bif_cfc0(self, "{blob}")')
+
+
+def test_source_capture_spread(tmp_path, monkeypatch):
+    server = SpreadServer()
+    adapter = server.adapter(tmp_path, monkeypatch)
+    adapter.workers = 3
+    adapter.get_publication("123")
+    root = tmp_path / "libby-overdrive/123"
+    manifest = json.loads(next((root / "captures").glob("*.json")).read_text())
+    source = root / manifest["source_documents"]
+    documents = [
+        json.loads(path.read_text()) for path in sorted((source / "components").glob("*.json"))
+    ]
+    assert [doc["spine_index"] for doc in documents] == [0, 1, 2]
+    assert [doc["component"] for doc in documents] == [
+        part["path"] for part in server.book["spine"]
+    ]
+    assert len({tuple(doc["stylesheets"]) for doc in documents}) == 1
+    assert len(list((source / "stylesheets").glob("*.json"))) == 1
+    style = json.loads((root / documents[0]["stylesheets"][0]).read_text())["document"]
+    css = (root / style["object"]).read_bytes()
+    assert b"color: transparent" in css and b"left: -12px" in css
+    assert style["representation"] == "original"
+    for doc in documents:
+        body = doc["decoded_body"]
+        text = (root / body["object"]).read_bytes()
+        assert b"Synthetic OCR<br/>text" in text and b'class="mag spread' in text
+        assert body["representation"] == "original"
+        assert doc["document"]["representation"] == "sanitized-utf8"
+        assert b"parent.__bif" not in (root / doc["document"]["object"]).read_bytes()
+        for obj in (body, doc["document"], style):
+            data = (root / obj["object"]).read_bytes()
+            assert hashlib.sha256(data).hexdigest() == obj["sha256"]
+            assert len(data) == obj["byte_count"]
+
+
+def test_source_capture_mapping_failure(tmp_path, monkeypatch):
+    server = SpreadServer()
+    server.extra_markup = "<p>Visible text prevents mapping</p>"
+    adapter = server.adapter(tmp_path, monkeypatch)
+    adapter.workers = 3
+    with pytest.raises(ServiceResponseError, match="CSS spread"):
+        adapter.get_publication("123")
+    root = tmp_path / "libby-overdrive/123"
+    manifest = json.loads(next((root / "captures").glob("*.json")).read_text())
+    assert not manifest["complete"] and manifest["assets"] == []
+    source = root / manifest["source_documents"]
+    record = json.loads((source / "components/000000.json").read_text())
+    assert (
+        b"Visible text prevents mapping" in (root / record["decoded_body"]["object"]).read_bytes()
+    )
+    assert (root / record["stylesheets"][0]).is_file()
+    # All responses fetched by the workers are preserved, including those
+    # that the ordered mapping consumer never reaches.
+    for call in server.calls:
+        if call.url.path in server.component_images:
+            index = list(server.component_images).index(call.url.path)
+            assert (source / "components" / f"{index:06}.json").is_file()
+    assert not list(root.rglob("*.jpg"))
+
+
+@pytest.mark.parametrize("refresh", [False, True])
+def test_source_capture_legacy_cache(tmp_path, monkeypatch, refresh):
+    from shutil import rmtree
+
+    server = Server()
+    adapter = server.adapter(tmp_path, monkeypatch)
+    adapter.get_publication("123")
+    root = tmp_path / "libby-overdrive/123"
+    old = next((root / "captures").glob("*.json"))
+    record = json.loads(old.read_text())
+    # Recreate the exact pre-preservation cache layout.
+    rmtree(root / record.pop("source_documents"))
+    rmtree(root / "source-captures")
+    rmtree(root / "shards/source-objects")
+    old.write_text(json.dumps(record, indent=2))
+    old_files = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    adapter.refresh = refresh
+    server.catalog["description"] = "New catalog description"
+    adapter.get_publication("123")
+    for path, data in old_files.items():
+        assert path.read_bytes() == data
+    new = next(path for path in (root / "captures").glob("*.json") if path != old)
+    manifest = json.loads(new.read_text())
+    assert manifest["complete"]
+    assert manifest["sources"]["catalog"]["description"] == "New catalog description"
+    assert json.loads(old.read_text())["sources"]["catalog"]["description"] == "Description"
+    assert len(list((root / manifest["source_documents"] / "components").glob("*.json"))) == 3
+    assert len(list((root / "shards/objects").rglob("*.jpg"))) == 3
+    source_objects = set((root / "shards/source-objects").rglob("*.html"))
+    assert len(source_objects) == 3
+    adapter.get_publication("123")
+    assert len(list((root / "captures").glob("*.json"))) == 3
+    assert set((root / "shards/source-objects").rglob("*.html")) == source_objects
+    assert len(list((root / "shards/source-objects").rglob("*.css"))) == 1
+
+
+def test_source_capture_ambiguous_cover(tmp_path, monkeypatch):
+    server = Server()
+    server.book["nav"]["landmarks"].append(deepcopy(server.book["nav"]["landmarks"][0]))
+    with pytest.raises(ServiceResponseError, match="unambiguous"):
+        server.adapter(tmp_path, monkeypatch).get_publication("123")
+    root = tmp_path / "libby-overdrive/123"
+    record = json.loads(next((root / "captures").glob("*.json")).read_text())
+    assert not record["complete"] and record["assets"] == []
+    assert len(record["sources"]["reader"]["nav"]["landmarks"]) == 2
+    assert list((root / record["source_documents"]).iterdir()) == []
+    assert all(request.url.path == "/" for request in server.calls)
+
+
+class BlankServer(InlineServer):
+    def __init__(self):
+        super().__init__()
+        for part in self.book["spine"]:
+            part["rendition-viewport"] = {"width": 100, "height": 150}
+        self.blank_content = ""
+        self.blank_style = ""
+        self.extra_css = ""
+
+    def handle(self, request):
+        if request.url.path in self.component_images:
+            response = super().handle(request)
+            key = request.url.path.rsplit("/", 1)[1].split(".")[0]
+            if request.url.path == list(self.component_images)[1]:
+                body = (
+                    f'<body data-loc="7"><div class="{key}" id="{key}" data-loc="8"'
+                    + self.blank_style
+                    + ">"
+                    + self.blank_content
+                    + "</div></body>"
+                )
+                blob = base64.b64encode(body.encode()).decode()
+                head = response.text.split("<img", 1)[0]
+                return httpx.Response(
+                    200,
+                    text=head
+                    + '<body><script>parent.__bif_cfc0(self, "'
+                    + blob
+                    + '")</script></body>',
+                )
+            return response
+        if request.url.path == "/styles/pages.css":
+            self.calls.append(request)
+            return httpx.Response(
+                200,
+                text=(
+                    '@font-face {font-family: "Book"; src: url(font.woff)}'
+                    "img {width: 100%; height: 100%}"
+                    "body {width: 100px; height: 150px; margin: 0;"
+                    "text-rendering: optimizeSpeed}"
+                    "body > div {width: 100px; height: 150px; overflow: hidden;"
+                    "position: relative}" + self.extra_css
+                ),
+                headers={"Content-Type": "text/css"},
+            )
+        return super().handle(request)
+
+
+def test_blank_page_originals_and_derivation(tmp_path, monkeypatch):
+    server = BlankServer()
+    adapter = server.adapter(tmp_path, monkeypatch)
+    publication = adapter.get_publication("123")
+    assert publication.cover.path.read_bytes() == server.images["cover.jpg"]
+    blank, last = publication.narrative
+    assert last.path.read_bytes() == server.images["a.jpg"]
+    assert blank.numbers == (1,) and last.numbers == (2,)
+    with Image.open(blank.path) as image:
+        assert image.size == (100, 150)
+        assert image.format == "PNG"
+        assert image.getextrema() == ((255, 255),) * 3
+    assert not any(r.url.path.endswith("z.jpg") for r in server.calls)
+    root = tmp_path / "libby-overdrive/123"
+    capture = json.loads(next((root / "captures").glob("*.json")).read_text())
+    record = capture["assets"][1]
+    assert record["derivation"] == {
+        "kind": "blank-page",
+        "viewport": [100, 150],
+        "canvas_color": "#ffffff",
+    }
+    assert "source_path" not in record
+    assert "derivation" not in capture["assets"][0]
+    doc = json.loads((root / capture["source_documents"] / "components/000001.json").read_text())
+    assert (root / doc["decoded_body"]["object"]).is_file()
+    output = tmp_path / "blank.cbz"
+    write_cbz(prepare_comic_metadata(publication), output)
+    with ZipFile(output) as z:
+        assert z.read("00001.png") == blank.path.read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("blank_content", "Visible text"),
+        ("blank_content", "<span/>"),
+        ("blank_style", ' style="background-color: black"'),
+        ("extra_css", "body {background-color: black}"),
+        ("extra_css", "div::before {content: 'visible'}"),
+        ("extra_css", "@media screen {body {background-color: red}}"),
+        ("extra_css", "body > div {border: 1px solid black}"),
+    ],
+)
+def test_blank_page_rejects_ambiguous_rendering(tmp_path, monkeypatch, field, value):
+    server = BlankServer()
+    setattr(server, field, value)
+    with pytest.raises(ServiceResponseError):
+        server.adapter(tmp_path, monkeypatch).get_publication("123")
+    assert not any(r.url.path.endswith(".jpg") for r in server.calls)
+
+
+def test_marvel_credits_cover(tmp_path, monkeypatch, marvel_collection):
+    server = marvel_collection
+    server.book["nav"]["toc"] = [
+        {"title": "Credits", "path": "pages/2.xhtml"},
+        {"title": "Synthetic issue #1", "path": "pages/3.xhtml"},
+    ]
+    publication = server.adapter(tmp_path, monkeypatch).get_publication("123")
+    assert publication.cover.path.read_bytes() == server.images["cover.jpg"]
+    manifest = json.loads(next(tmp_path.glob("libby-overdrive/123/captures/*.json")).read_text())
+    assert manifest["interpretation"] == {"cover_index": 0, "cover_source": "inferred"}
+
+
+@pytest.mark.parametrize(
+    ("title", "path"),
+    [
+        ("Introduction", "pages/2.xhtml"),
+        ("Credits", "pages/3.xhtml"),
+    ],
+)
+def test_marvel_credits_cover_rejects_other_patterns(
+    tmp_path, monkeypatch, marvel_collection, title, path
+):
+    server = marvel_collection
+    server.book["nav"]["toc"] = [
+        {"title": title, "path": path},
+        {"title": "Synthetic issue #1", "path": "pages/3.xhtml"},
+    ]
+    with pytest.raises(ServiceResponseError, match="unambiguous"):
+        server.adapter(tmp_path, monkeypatch).get_publication("123")
